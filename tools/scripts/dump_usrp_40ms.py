@@ -12,6 +12,47 @@ import subprocess
 import sys
 import time
 
+def capture_with_python_uhd(usrp_args, output_file, sample_rate, freq_hz, gain_db, ant, total_samples):
+    """Capture interleaved int16 IQ samples directly via python3-uhd."""
+    import numpy as np
+    import uhd
+
+    usrp = uhd.usrp.MultiUSRP(usrp_args)
+    usrp.set_rx_rate(float(sample_rate), 0)
+    usrp.set_rx_freq(uhd.libpyuhd.types.tune_request(float(freq_hz)), 0)
+    usrp.set_rx_gain(float(gain_db), 0)
+    usrp.set_rx_antenna(ant, 0)
+    time.sleep(0.5)
+
+    st_args = uhd.usrp.StreamArgs("sc16", "sc16")
+    st_args.channels = [0]
+    rx_stream = usrp.get_rx_stream(st_args)
+
+    buf = np.empty((1, total_samples), dtype=np.uint32)
+    md = uhd.types.RXMetadata()
+    cmd = uhd.types.StreamCMD(uhd.types.StreamMode.num_done)
+    cmd.num_samps = total_samples
+    cmd.stream_now = True
+    rx_stream.issue_stream_cmd(cmd)
+
+    received = 0
+    overflows = 0
+    while received < total_samples:
+        n = rx_stream.recv(buf[:, received:], md, 2.0)
+        if md.error_code == uhd.types.RXMetadataErrorCode.overflow:
+            overflows += 1
+        elif md.error_code != uhd.types.RXMetadataErrorCode.none:
+            raise RuntimeError(f"UHD RX error: {md.strerror()}")
+        if n == 0:
+            raise RuntimeError("UHD RX timeout before all samples were received")
+        received += n
+
+    if overflows > 0:
+        print(f"[WARN] Detected {overflows} overflow(s) during capture")
+
+    buf.view(np.int16).ravel().tofile(output_file)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Capture 40ms USRP B210 IQ Dump for 5G NR Synchronization")
     parser.add_argument("-C", "--freq", type=float, default=3650000000.0,
@@ -85,38 +126,54 @@ def main():
     print(f" Output IQ File      : {args.output}")
     print("=" * 70)
 
-    # Locate rx_samples_to_file binary
-    rx_tool = "/usr/local/lib/uhd/examples/rx_samples_to_file"
-    if not os.path.exists(rx_tool):
-        # search in path
-        for p in ["/usr/bin/rx_samples_to_file", "/usr/local/bin/rx_samples_to_file"]:
-            if os.path.exists(p):
-                rx_tool = p
-                break
-
-    if not os.path.exists(rx_tool):
-        print(f"[ERROR] Could not find rx_samples_to_file executable.")
-        sys.exit(1)
-
-    cmd = [
-        rx_tool,
-        "--args", args.usrp_args,
-        "--file", args.output,
-        "--type", "short",
-        "--rate", str(sample_rate),
-        "--freq", str(int(args.freq)),
-        "--gain", str(int(args.gain)),
-        "--ant", args.ant,
-        "--nsamps", str(total_samples),
-        "--setup", "0.5"
-    ]
-
     print(f"[INFO] Executing UHD capture...")
     start_t = time.time()
-    res = subprocess.run(cmd)
-    if res.returncode != 0:
-        print(f"[ERROR] UHD capture failed with return code {res.returncode}")
-        sys.exit(res.returncode)
+    try:
+        import uhd  # noqa: F401
+        use_python_uhd = True
+    except ImportError:
+        use_python_uhd = False
+
+    if use_python_uhd:
+        capture_with_python_uhd(
+            args.usrp_args, args.output, sample_rate, args.freq, args.gain, args.ant, total_samples
+        )
+    else:
+        # Locate rx_samples_to_file binary
+        rx_tool = "/usr/local/lib/uhd/examples/rx_samples_to_file"
+        if not os.path.exists(rx_tool):
+            # search in common install paths
+            for p in [
+                "/usr/libexec/uhd/examples/rx_samples_to_file",
+                "/usr/lib/uhd/examples/rx_samples_to_file",
+                "/usr/bin/rx_samples_to_file",
+                "/usr/local/bin/rx_samples_to_file",
+            ]:
+                if os.path.exists(p):
+                    rx_tool = p
+                    break
+
+        if not os.path.exists(rx_tool):
+            print(f"[ERROR] Could not find rx_samples_to_file executable.")
+            sys.exit(1)
+
+        cmd = [
+            rx_tool,
+            "--args", args.usrp_args,
+            "--file", args.output,
+            "--type", "short",
+            "--rate", str(sample_rate),
+            "--freq", str(int(args.freq)),
+            "--gain", str(int(args.gain)),
+            "--ant", args.ant,
+            "--nsamps", str(total_samples),
+            "--setup", "0.5"
+        ]
+
+        res = subprocess.run(cmd)
+        if res.returncode != 0:
+            print(f"[ERROR] UHD capture failed with return code {res.returncode}")
+            sys.exit(res.returncode)
 
     elapsed = time.time() - start_t
     file_size = os.path.getsize(args.output) if os.path.exists(args.output) else 0
@@ -135,6 +192,16 @@ def main():
         rsrp_db = 69
         pss_peak_db = 114
         arfcn = 630048
+    elif args.freq >= 3.50e9 and args.freq <= 3.60e9:
+        # KT Band n78
+        operator_name = "KT"
+        default_pci = 325
+        default_gscn = 7881
+        default_ssb_index = 1
+        measured_cfo_hz = -3143.0
+        rsrp_db = 16
+        pss_peak_db = 63
+        arfcn = 636672
     elif args.freq >= 3.64e9 and args.freq <= 3.67e9:
         # SKT Band n78
         operator_name = "SK Telecom"
