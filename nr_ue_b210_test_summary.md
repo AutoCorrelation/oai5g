@@ -68,7 +68,8 @@ sudo ./nr-uesoftmodem -r 51 --numerology 1 --band 78 -C 3450000000 --ssb 210 --u
      - `nr-uesoftmodem` 로그에서 **PBCH 디코딩 성공 + PCI 확정(`SYNC_LOCKED`)** 확인 시 즉시 중단.
   3. **AGC 자동 게인 프로브 + 40 ms IQ 덤프 (`30.72 Msps / 51 PRB / FFT 1024`)**:
      - 2 ms 프로브로 `peak_int16`/클리핑 비율을 확인해 USRP gain을 자동 조정한 뒤 `40 ms` (`1,228,800` samples, `4,915,200` bytes) 캡처 및 overflow 자동 재시도.
-     - 실측된 `PCI`, `GSCN`, `SSB SC offset`, `SSB index`, `RSRP`, `CFO`, 캡처 품질(`gain`, `peak`, `rms_dbfs`, `clipping_ratio`, `overflows`)을 JSON에 저장.
+     - 실측된 `PCI`, `GSCN`, `SSB SC offset`, `SSB index`, `RSRP`, `CFO`, 캡처 품질(`gain`, `peak`, `rms_dbfs`, `clipping_ratio`, `overflows`)을 JSON에 저장 (`tag: "sync_ok"`).
+     - **동기화 실패 시 Fallback 덤프**: 모든 후보에서 동기화에 실패하면 원래 Fast-Path 중심주파수로 40 ms IQ를 캡처하고 `<carrier>_40ms_sync_fail.dat/.json` (`tag: "sync_fail"`, `fallback_to_fast_path: true`)으로 저장하여 약전계/실패 케이스 오프라인 분석에 활용.
 
 ---
 

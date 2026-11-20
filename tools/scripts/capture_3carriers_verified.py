@@ -536,20 +536,21 @@ def capture_iq_40ms(
     }
 
 
-def write_carrier_metadata(meta_file, operator, center_freq_hz, sync_res, cap_stats):
+def write_carrier_metadata(meta_file, operator, center_freq_hz, sync_res, cap_stats, tag="sync_ok", fallback_dump=False):
     point_a_hz = center_freq_hz - (NUM_PRB * 12 * SCS_KHZ * 1000 / 2)
     gscn = sync_res["gscn"]
     ssb_center_freq_hz = gscn_to_ssb_freq_hz(gscn) if gscn is not None else None
-    arfcn = freq_hz_to_nr_arfcn(ssb_center_freq_hz) if ssb_center_freq_hz is not None else 0
+    arfcn = freq_hz_to_nr_arfcn(ssb_center_freq_hz) if ssb_center_freq_hz is not None else None
 
     ssb_sc_offset = sync_res["ssb_offset"]
     if ssb_sc_offset is None and ssb_center_freq_hz is not None:
         ssb_start_hz = ssb_center_freq_hz - (20 * 12 * SCS_KHZ * 1000 / 2)
         ssb_sc_offset = int(round((ssb_start_hz - point_a_hz) / (SCS_KHZ * 1000)))
 
-    pci = sync_res["pci"] if sync_res["pci"] is not None else 0
+    pci = sync_res["pci"]
     meta = {
         "capture_timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "tag": tag,
         "operator": operator,
         "center_freq_hz": float(center_freq_hz),
         "sample_rate_hz": SAMPLE_RATE_HZ,
@@ -564,8 +565,8 @@ def write_carrier_metadata(meta_file, operator, center_freq_hz, sync_res, cap_st
         "fft_size": FFT_SIZE,
         "sync_parameters": {
             "target_pci": pci,
-            "nid_2_pss": pci % 3,
-            "nid_1_sss": pci // 3,
+            "nid_2_pss": (pci % 3) if pci is not None else None,
+            "nid_1_sss": (pci // 3) if pci is not None else None,
             "detected_ssb_sc_offset": ssb_sc_offset,
             "ssb_center_freq_hz": ssb_center_freq_hz,
             "gscn": gscn,
@@ -590,6 +591,7 @@ def write_carrier_metadata(meta_file, operator, center_freq_hz, sync_res, cap_st
         "verification": {
             "verified_by_modem": sync_res["verified"],
             "status": sync_res["status"],
+            "fallback_to_fast_path": fallback_dump,
             "pbch_ok_count": sync_res["pbch_ok_count"],
             "is_barred": sync_res["is_barred"],
             "modem_log": sync_res["log_file"],
@@ -724,6 +726,7 @@ def main():
         print(f"\n>>> [{carrier.upper()} - {cfg['operator']}] Starting SSB verification ({len(candidates)} candidate(s))")
 
         verified_res = None
+        fast_path_res = None
         for idx, freq_hz in enumerate(candidates):
             phase = "FAST-PATH" if idx == 0 else f"SWEEP {idx}/{len(candidates)-1}"
             log_file = log_dir / f"{carrier}_{idx+1:02d}_{freq_hz/1e6:.3f}MHz.log"
@@ -742,6 +745,9 @@ def main():
                 dry_run=args.dry_run,
             )
 
+            if idx == 0:
+                fast_path_res = res
+
             print(
                 f"    -> [{res['status']}] PCI={res['pci']} | GSCN={res['gscn']} | "
                 f"SSB_off={res['ssb_offset']} | RSRP={res['rsrp_db']} dB/RE | "
@@ -759,27 +765,32 @@ def main():
             if not args.dry_run and idx < len(candidates) - 1:
                 time.sleep(0.5)
 
-        if verified_res is None:
-            print(f"  [FAIL] {carrier.upper()}: No SSB passed nr-uesoftmodem Initial Sync across all candidates.")
-            summary.append({
-                "carrier": carrier,
-                "operator": cfg["operator"],
-                "ok": False,
-                "reason": "SSB_NOT_FOUND",
-            })
-            continue
-
         # Allow UHD device to settle after nr-uesoftmodem exits
         if not args.dry_run:
             time.sleep(1.0)
 
-        dump_freq_hz = verified_res["freq_hz"]
-        dat_file = out_dir / f"{carrier}_40ms.dat"
-        json_file = out_dir / f"{carrier}_40ms.json"
-        print(
-            f"  [DUMP] Capturing 40ms IQ for {carrier.upper()} @ {dump_freq_hz/1e6:.3f} MHz "
-            f"(PCI={verified_res['pci']}, GSCN={verified_res['gscn']})..."
-        )
+        if verified_res is not None:
+            sync_ok = True
+            tag = "sync_ok"
+            meta_sync_res = verified_res
+            dump_freq_hz = verified_res["freq_hz"]
+            dat_file = out_dir / f"{carrier}_40ms.dat"
+            json_file = out_dir / f"{carrier}_40ms.json"
+            print(
+                f"  [DUMP] Capturing 40ms IQ for {carrier.upper()} @ {dump_freq_hz/1e6:.3f} MHz "
+                f"(PCI={verified_res['pci']}, GSCN={verified_res['gscn']})..."
+            )
+        else:
+            sync_ok = False
+            tag = "sync_fail"
+            meta_sync_res = fast_path_res
+            dump_freq_hz = int(cfg["fast_freq_hz"])
+            dat_file = out_dir / f"{carrier}_40ms_sync_fail.dat"
+            json_file = out_dir / f"{carrier}_40ms_sync_fail.json"
+            print(
+                f"  [FALLBACK-DUMP] {carrier.upper()}: Sync failed across all candidates. "
+                f"Capturing 40ms IQ on fast-path freq @ {dump_freq_hz/1e6:.3f} MHz (tag={tag})..."
+            )
 
         cap_stats = capture_iq_40ms(
             usrp_args=args.usrp_args,
@@ -794,14 +805,17 @@ def main():
             meta_file=json_file,
             operator=cfg["operator"],
             center_freq_hz=dump_freq_hz,
-            sync_res=verified_res,
+            sync_res=meta_sync_res,
             cap_stats=cap_stats,
+            tag=tag,
+            fallback_dump=(not sync_ok),
         )
 
         clip_warn = " [CLIP WARN]" if cap_stats["clipping_ratio"] > 0.001 else ""
         ovf_warn = " [OVERFLOW WARN]" if cap_stats["overflows"] > 0 else ""
+        status_label = "OK" if sync_ok else "SYNC_FAIL"
         print(
-            f"  [OK] Saved {dat_file.name} + {json_file.name} | "
+            f"  [{status_label}] Saved {dat_file.name} + {json_file.name} | "
             f"gain={cap_stats['rx_gain_db']} dB, peak={cap_stats['peak_int16']}/32767, "
             f"rms={cap_stats['rms_dbfs']} dBFS, ovf={cap_stats['overflows']}{clip_warn}{ovf_warn}"
         )
@@ -809,13 +823,14 @@ def main():
         summary.append({
             "carrier": carrier,
             "operator": cfg["operator"],
-            "ok": True,
+            "ok": sync_ok,
+            "tag": tag,
             "center_freq_mhz": round(dump_freq_hz / 1e6, 3),
-            "pci": verified_res["pci"],
-            "gscn": verified_res["gscn"],
-            "ssb_offset": verified_res["ssb_offset"],
-            "rsrp_db": verified_res["rsrp_db"],
-            "cfo_hz": verified_res["cfo_hz"],
+            "pci": meta_sync_res["pci"],
+            "gscn": meta_sync_res["gscn"],
+            "ssb_offset": meta_sync_res["ssb_offset"],
+            "rsrp_db": meta_sync_res["rsrp_db"],
+            "cfo_hz": meta_sync_res["cfo_hz"],
             "dump_gain_db": cap_stats["rx_gain_db"],
             "peak_int16": cap_stats["peak_int16"],
             "clipping_ratio": cap_stats["clipping_ratio"],
@@ -833,27 +848,28 @@ def main():
             indent=2,
         )
 
-    print("\n" + "=" * 96)
-    print("                           FIELD CAPTURE VERIFICATION SUMMARY")
-    print("=" * 96)
+    print("\n" + "=" * 100)
+    print("                             FIELD CAPTURE VERIFICATION SUMMARY")
+    print("=" * 100)
     print(
-        f"{'Carrier':<8} | {'Status':<6} | {'Freq(MHz)':<10} | {'GSCN':<6} | {'Off':<5} | "
+        f"{'Carrier':<8} | {'Status':<9} | {'Freq(MHz)':<10} | {'GSCN':<6} | {'Off':<5} | "
         f"{'PCI':<5} | {'RSRP':<6} | {'Gain':<6} | {'Peak':<6} | {'Ovf':<3}"
     )
-    print("-" * 96)
+    print("-" * 100)
     all_ok = True
     for row in summary:
-        if row["ok"]:
-            print(
-                f"{row['carrier'].upper():<8} | {'OK':<6} | {row['center_freq_mhz']:<10.3f} | "
-                f"{str(row['gscn'] or '-'):<6} | {str(row['ssb_offset'] if row['ssb_offset'] is not None else '-'):<5} | "
-                f"{str(row['pci']):<5} | {str(row['rsrp_db'] if row['rsrp_db'] is not None else '-'):<6} | "
-                f"{row['dump_gain_db']:<6.1f} | {row['peak_int16']:<6} | {row['overflows']:<3}"
-            )
-        else:
+        status_str = "OK" if row["ok"] else "SYNC_FAIL"
+        if not row["ok"]:
             all_ok = False
-            print(f"{row['carrier'].upper():<8} | {'FAIL':<6} | {'-':<10} | {'-':<6} | {'-':<5} | {'-':<5} | {'-':<6} | {'-':<6} | {'-':<6} | -")
-    print("=" * 96)
+        print(
+            f"{row['carrier'].upper():<8} | {status_str:<9} | {row['center_freq_mhz']:<10.3f} | "
+            f"{str(row['gscn'] if row['gscn'] is not None else '-'):<6} | "
+            f"{str(row['ssb_offset'] if row['ssb_offset'] is not None else '-'):<5} | "
+            f"{str(row['pci'] if row['pci'] is not None else '-'):<5} | "
+            f"{str(row['rsrp_db'] if row['rsrp_db'] is not None else '-'):<6} | "
+            f"{row['dump_gain_db']:<6.1f} | {row['peak_int16']:<6} | {row['overflows']:<3}"
+        )
+    print("=" * 100)
     print(f"Summary saved to: {summary_file}")
 
     sys.exit(0 if all_ok else 2)
