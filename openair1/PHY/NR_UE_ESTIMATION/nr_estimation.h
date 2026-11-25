@@ -56,6 +56,16 @@ int nr_pbch_channel_estimation(const NR_DL_FRAME_PARMS *frame_parms,
                                bool sidelink,
                                uint Nid);
 
+bool nr_pbch_use_yednn(void);
+
+int nr_pbch_channel_estimation_yednn(const NR_DL_FRAME_PARMS *frame_parms,
+                                     c16_t dl_ch_estimates[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size],
+                                     uint ssb_index,
+                                     uint n_hf,
+                                     int ssb_start_subcarrier,
+                                     const c16_t rxdataF_pbch[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size],
+                                     uint Nid);
+
 void nr_pdsch_channel_estimation(PHY_VARS_NR_UE *ue,
                                  const UE_nr_rxtx_proc_t *proc,
                                  const fapi_nr_dl_config_dlsch_pdu_rel15_t *dlsch,

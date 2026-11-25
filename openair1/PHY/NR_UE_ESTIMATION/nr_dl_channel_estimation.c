@@ -5,8 +5,11 @@
 #include "assertions.h"
 #include "nr_common.h"
 #include "platform_types.h"
+#include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
+#include "dlce_yednn.h"
 #include "nr_estimation.h"
 #include "PHY/NR_REFSIG/nr_refsig.h"
 #include "PHY/NR_REFSIG/nr_mod_table.h"
@@ -681,6 +684,128 @@ int nr_pbch_channel_estimation(const NR_DL_FRAME_PARMS *frame_parms,
 
   TracyCZoneEnd(ctx);
   return(0);
+}
+
+bool nr_pbch_use_yednn(void)
+{
+  static int cached = -1;
+  int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+  if (v < 0) {
+    const char *env = getenv("OAI_PBCH_YEDNN");
+    v = (env != NULL && atoi(env) != 0) ? 1 : 0;
+    __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+  }
+  return v != 0;
+}
+
+static void extract_pbch_ls_pilots(const NR_DL_FRAME_PARMS *frame_parms,
+                                   const c16_t rxdataF_pbch[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size],
+                                   int aarx,
+                                   int ssb_start_subcarrier,
+                                   int v,
+                                   const c16_t pilot_sym0[60],
+                                   const c16_t pilot_sym1[24],
+                                   const c16_t pilot_sym2[60],
+                                   float ls_re[DLCE_NPILOTS],
+                                   float ls_im[DLCE_NPILOTS])
+{
+  const float inv_q15 = 1.0f / 32768.0f;
+  int p = 0;
+  for (int t = 0; t < 3; t++) {
+    const c16_t *rxF = rxdataF_pbch[t][aarx];
+    const c16_t *pil = (t == 0) ? pilot_sym0 : (t == 1) ? pilot_sym1 : pilot_sym2;
+    const int n_pil = (t == 1) ? 24 : 60;
+    for (int idx = 0; idx < n_pil; idx++) {
+      int m = (t == 1 && idx >= 12) ? (idx + 36) : idx;
+      int re_offset = ssb_start_subcarrier + 4 * m + v;
+      float xr = (float)rxF[re_offset].r;
+      float xi = (float)rxF[re_offset].i;
+      float pr = (float)pil[idx].r * inv_q15;
+      float pi = (float)pil[idx].i * inv_q15;
+      /* pil returned by nr_pbch_dmrs_rx() is already conj(ref) */
+      ls_re[p] = xr * pr - xi * pi;
+      ls_im[p] = xr * pi + xi * pr;
+      p++;
+    }
+  }
+}
+
+int nr_pbch_channel_estimation_yednn(const NR_DL_FRAME_PARMS *frame_parms,
+                                     c16_t dl_ch_estimates[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size],
+                                     uint ssb_index,
+                                     uint n_hf,
+                                     int ssb_start_subcarrier,
+                                     const c16_t rxdataF_pbch[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size],
+                                     uint Nid)
+{
+  const int symb_sz = frame_parms->ofdm_symbol_size;
+  const int nb_ant = frame_parms->nb_antennas_rx;
+  if (ssb_start_subcarrier < 0 || ssb_start_subcarrier + DLCE_NSC > symb_sz) {
+    for (int t = 0; t < 3; t++) {
+      for (int aarx = 0; aarx < nb_ant; aarx++)
+        memset(dl_ch_estimates[t][aarx], 0, (size_t)symb_sz * sizeof(c16_t));
+    }
+    return -1;
+  }
+
+  const uint *gold_seq = nr_gold_pbch(frame_parms->Lmax, Nid, n_hf, ssb_index);
+  const int v = (int)(Nid % 4);
+
+  c16_t pilot_sym0[60] __attribute__((aligned(16)));
+  c16_t pilot_sym1[24] __attribute__((aligned(16)));
+  c16_t pilot_sym2[60] __attribute__((aligned(16)));
+  nr_pbch_dmrs_rx(0, gold_seq, pilot_sym0, false);
+  nr_pbch_dmrs_rx(1, gold_seq, pilot_sym1, false);
+  nr_pbch_dmrs_rx(2, gold_seq, pilot_sym2, false);
+
+  float h_re[nb_ant][DLCE_GRID_SIZE];
+  float h_im[nb_ant][DLCE_GRID_SIZE];
+  float max_abs = 0.0f;
+
+  for (int aarx = 0; aarx < nb_ant; aarx++) {
+    float ls_re[DLCE_NPILOTS];
+    float ls_im[DLCE_NPILOTS];
+    extract_pbch_ls_pilots(frame_parms,
+                           rxdataF_pbch,
+                           aarx,
+                           ssb_start_subcarrier,
+                           v,
+                           pilot_sym0,
+                           pilot_sym1,
+                           pilot_sym2,
+                           ls_re,
+                           ls_im);
+    dlce_yednn_estimate_from_ls(ls_re, ls_im, v, 1, h_re[aarx], h_im[aarx]);
+
+    for (int k = 0; k < DLCE_NSC; k++) {
+      for (int t = 0; t < 3; t++) {
+        int idx = k * DLCE_NSYM + (t + 1);
+        float ar = fabsf(h_re[aarx][idx]);
+        float ai = fabsf(h_im[aarx][idx]);
+        if (ar > max_abs)
+          max_abs = ar;
+        if (ai > max_abs)
+          max_abs = ai;
+      }
+    }
+  }
+
+  const float out_scale = (max_abs > 32767.0f) ? (32767.0f / max_abs) : 1.0f;
+  for (int t = 0; t < 3; t++) {
+    const int sym = t + 1;
+    for (int aarx = 0; aarx < nb_ant; aarx++) {
+      c16_t *dl_ch = dl_ch_estimates[t][aarx];
+      for (int k = 0; k < DLCE_NSC; k++) {
+        int idx = k * DLCE_NSYM + sym;
+        dl_ch[k].r = (int16_t)lrintf(h_re[aarx][idx] * out_scale);
+        dl_ch[k].i = (int16_t)lrintf(h_im[aarx][idx] * out_scale);
+      }
+      if (symb_sz > DLCE_NSC)
+        memset(&dl_ch[DLCE_NSC], 0, (size_t)(symb_sz - DLCE_NSC) * sizeof(c16_t));
+    }
+  }
+
+  return 0;
 }
 
 void nr_pdcch_channel_estimation(const NR_DL_FRAME_PARMS *frame_parms,

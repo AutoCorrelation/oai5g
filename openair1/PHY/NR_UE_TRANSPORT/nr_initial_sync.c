@@ -80,37 +80,61 @@ static bool nr_pbch_detection(const UE_nr_rxtx_proc_t *proc,
     int16_t pbch_e_rx[NR_POLAR_PBCH_E];
 
     uint8_t log2_maxh = 0;
-    for (int i = pbch_initial_symbol; i < pbch_initial_symbol + 3; i++) {
-      __attribute__((aligned(32))) c16_t dl_ch_estimates[nb_ant][estimateSz];
-      for (int aarx = 0; aarx < nb_ant; aarx++) {
-        nr_pbch_channel_estimation(frame_parms,
-                                   NULL,
-                                   dl_ch_estimates[aarx],
-                                   proc,
-                                   i - pbch_initial_symbol,
-                                   ssb->i_ssb,
-                                   ssb->n_hf,
-                                   ssb_start_subcarrier,
-                                   rxdataF[i][aarx],
-                                   false,
-                                   Nid_cell);
+    if (nr_pbch_use_yednn()) {
+      __attribute__((aligned(32))) c16_t dl_ch_estimates_pbch[3][nb_ant][estimateSz];
+      nr_pbch_channel_estimation_yednn(frame_parms,
+                                       dl_ch_estimates_pbch,
+                                       ssb->i_ssb,
+                                       ssb->n_hf,
+                                       ssb_start_subcarrier,
+                                       &rxdataF[pbch_initial_symbol],
+                                       Nid_cell);
+      for (int i = pbch_initial_symbol; i < pbch_initial_symbol + 3; i++) {
+        nr_generate_pbch_llr(NULL,
+                             proc,
+                             frame_parms,
+                             i,
+                             ssb->i_ssb,
+                             Nid_cell,
+                             ssb_start_subcarrier,
+                             rxdataF[i],
+                             dl_ch_estimates_pbch[i - pbch_initial_symbol],
+                             pbch_e_rx,
+                             &log2_maxh);
       }
-      if (DUMP_PBCH_CH_ESTIMATES) {
-        char varName[30] = "";
-        snprintf(varName, sizeof(varName), "pbch_ch_estimates_symbol_%d", i);
-        LOG_MM("pbch_ch_estimates", varName, dl_ch_estimates, nb_ant * estimateSz, 1, 1);
+    } else {
+      for (int i = pbch_initial_symbol; i < pbch_initial_symbol + 3; i++) {
+        __attribute__((aligned(32))) c16_t dl_ch_estimates[nb_ant][estimateSz];
+        for (int aarx = 0; aarx < nb_ant; aarx++) {
+          nr_pbch_channel_estimation(frame_parms,
+                                     NULL,
+                                     dl_ch_estimates[aarx],
+                                     proc,
+                                     i - pbch_initial_symbol,
+                                     ssb->i_ssb,
+                                     ssb->n_hf,
+                                     ssb_start_subcarrier,
+                                     rxdataF[i][aarx],
+                                     false,
+                                     Nid_cell);
+        }
+        if (DUMP_PBCH_CH_ESTIMATES) {
+          char varName[30] = "";
+          snprintf(varName, sizeof(varName), "pbch_ch_estimates_symbol_%d", i);
+          LOG_MM("pbch_ch_estimates", varName, dl_ch_estimates, nb_ant * estimateSz, 1, 1);
+        }
+        nr_generate_pbch_llr(NULL,
+                             proc,
+                             frame_parms,
+                             i,
+                             ssb->i_ssb,
+                             Nid_cell,
+                             ssb_start_subcarrier,
+                             rxdataF[i],
+                             dl_ch_estimates,
+                             pbch_e_rx,
+                             &log2_maxh);
       }
-      nr_generate_pbch_llr(NULL,
-                           proc,
-                           frame_parms,
-                           i,
-                           ssb->i_ssb,
-                           Nid_cell,
-                           ssb_start_subcarrier,
-                           rxdataF[i],
-                           dl_ch_estimates,
-                           pbch_e_rx,
-                           &log2_maxh);
     }
 
     if (0

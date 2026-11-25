@@ -640,38 +640,73 @@ int main(int argc, char **argv)
         proc.gNB_id = 0;
         int16_t pbch_e_rx[NR_POLAR_PBCH_E];
         uint8_t log2_maxh = 0;
-        for (int i = UE->symbol_offset + 1; i < UE->symbol_offset + 4; i++) {
-          nr_slot_fep(UE, frame_parms, proc.nr_slot_rx, i % frame_parms->symbols_per_slot, rxdataF, link_type_dl, 0, rxdata);
-          __attribute__((aligned(32))) struct complex16 rxdataF_symb[frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size];
-          __attribute__((aligned(32))) struct complex16 dl_ch_estimates[frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size];
-
-          for (int aarx = 0; aarx < frame_parms->nb_antennas_rx; aarx++) {
-            memcpy(rxdataF_symb[aarx],
-                   &rxdataF[0][i * frame_parms->ofdm_symbol_size],
-                   sizeof(c16_t) * frame_parms->ofdm_symbol_size);
-            nr_pbch_channel_estimation(frame_parms,
-                                       &UE->SL_UE_PHY_PARAMS,
-                                       dl_ch_estimates[aarx],
-                                       &proc,
-                                       i - (UE->symbol_offset + 1),
-                                       ssb_index % 8,
-                                       n_hf,
-                                       frame_parms->ssb_start_subcarrier,
-                                       rxdataF_symb[aarx],
-                                       false,
-                                       frame_parms->Nid_cell);
+        if (nr_pbch_use_yednn()) {
+          __attribute__((aligned(32))) c16_t rxdataF_pbch[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size];
+          __attribute__((aligned(32))) c16_t dl_ch_estimates_pbch[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size];
+          for (int t = 0; t < 3; t++) {
+            int sym_idx = UE->symbol_offset + 1 + t;
+            int sym_in_slot = sym_idx % frame_parms->symbols_per_slot;
+            nr_slot_fep(UE, frame_parms, proc.nr_slot_rx, sym_in_slot, rxdataF, link_type_dl, 0, rxdata);
+            for (int aarx = 0; aarx < frame_parms->nb_antennas_rx; aarx++) {
+              memcpy(rxdataF_pbch[t][aarx],
+                     &rxdataF[aarx][sym_in_slot * frame_parms->ofdm_symbol_size],
+                     sizeof(c16_t) * frame_parms->ofdm_symbol_size);
+            }
           }
-          nr_generate_pbch_llr(UE,
-                               &proc,
-                               frame_parms,
-                               i - UE->symbol_offset,
-                               ssb_index % 8,
-                               Nid_cell,
-                               frame_parms->ssb_start_subcarrier,
-                               rxdataF_symb,
-                               dl_ch_estimates,
-                               pbch_e_rx,
-                               &log2_maxh);
+          nr_pbch_channel_estimation_yednn(frame_parms,
+                                           dl_ch_estimates_pbch,
+                                           ssb_index % 8,
+                                           n_hf,
+                                           frame_parms->ssb_start_subcarrier,
+                                           rxdataF_pbch,
+                                           frame_parms->Nid_cell);
+          for (int t = 0; t < 3; t++) {
+            nr_generate_pbch_llr(UE,
+                                 &proc,
+                                 frame_parms,
+                                 t + 1,
+                                 ssb_index % 8,
+                                 Nid_cell,
+                                 frame_parms->ssb_start_subcarrier,
+                                 rxdataF_pbch[t],
+                                 dl_ch_estimates_pbch[t],
+                                 pbch_e_rx,
+                                 &log2_maxh);
+          }
+        } else {
+          for (int i = UE->symbol_offset + 1; i < UE->symbol_offset + 4; i++) {
+            nr_slot_fep(UE, frame_parms, proc.nr_slot_rx, i % frame_parms->symbols_per_slot, rxdataF, link_type_dl, 0, rxdata);
+            __attribute__((aligned(32))) struct complex16 rxdataF_symb[frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size];
+            __attribute__((aligned(32))) struct complex16 dl_ch_estimates[frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size];
+
+            for (int aarx = 0; aarx < frame_parms->nb_antennas_rx; aarx++) {
+              memcpy(rxdataF_symb[aarx],
+                     &rxdataF[0][i * frame_parms->ofdm_symbol_size],
+                     sizeof(c16_t) * frame_parms->ofdm_symbol_size);
+              nr_pbch_channel_estimation(frame_parms,
+                                         &UE->SL_UE_PHY_PARAMS,
+                                         dl_ch_estimates[aarx],
+                                         &proc,
+                                         i - (UE->symbol_offset + 1),
+                                         ssb_index % 8,
+                                         n_hf,
+                                         frame_parms->ssb_start_subcarrier,
+                                         rxdataF_symb[aarx],
+                                         false,
+                                         frame_parms->Nid_cell);
+            }
+            nr_generate_pbch_llr(UE,
+                                 &proc,
+                                 frame_parms,
+                                 i - UE->symbol_offset,
+                                 ssb_index % 8,
+                                 Nid_cell,
+                                 frame_parms->ssb_start_subcarrier,
+                                 rxdataF_symb,
+                                 dl_ch_estimates,
+                                 pbch_e_rx,
+                                 &log2_maxh);
+          }
         }
         fapiPbch_t result;
         int ret_ssb_idx;

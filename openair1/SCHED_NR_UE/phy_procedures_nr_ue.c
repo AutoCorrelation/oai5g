@@ -6,6 +6,8 @@
  * \brief Implementation of UE procedures from 36.213 LTE specifications
  */
 
+#include <time.h>
+
 #include "PHY/defs_RU.h"
 #include "utils.h"
 #define _GNU_SOURCE
@@ -898,9 +900,10 @@ int is_ssb_in_symbol(const PHY_VARS_NR_UE *ue,
     return false;
   }
 
-  const int startPbchSymb = nr_get_ssb_start_symbol(fp, ssbIndex) + 1;
-  const int startPbchSymbHf = (ssb_period == 0) ? (startPbchSymb + (fp->slots_per_frame * NR_SYMBOLS_PER_SLOT / 2))
-                                                : (fp->slots_per_frame * NR_SYMBOLS_PER_SLOT);
+  const int half_frame_sym = fp->slots_per_frame * NR_SYMBOLS_PER_SLOT / 2;
+  const int ssb_base = nr_get_ssb_start_symbol(fp, ssbIndex) + 1;
+  const int startPbchSymb = (ssb_period == 0) ? ssb_base : (ssb_base + (fp->half_frame_bit ? half_frame_sym : 0));
+  const int startPbchSymbHf = (ssb_period == 0) ? (ssb_base + half_frame_sym) : (fp->slots_per_frame * NR_SYMBOLS_PER_SLOT);
 
   // Skip if no SSB in current symbol
   if ((symbIdxInFrame >= startPbchSymb && symbIdxInFrame < (startPbchSymb + NB_SYMBOLS_PBCH))
@@ -932,17 +935,44 @@ int get_ssb_index_in_symbol(const PHY_VARS_NR_UE *ue, const int symbIdxInFrame, 
   return -1;
 }
 
+static inline bool pbch_stats_enabled(void)
+{
+  static int enabled = -1;
+  int e = __atomic_load_n(&enabled, __ATOMIC_RELAXED);
+  if (e < 0) {
+    const char *env = getenv("OAI_PBCH_STATS");
+    e = (env != NULL && atoi(env) != 0) ? 1 : 0;
+    __atomic_store_n(&enabled, e, __ATOMIC_RELAXED);
+  }
+  return e != 0;
+}
+
+static inline uint64_t pbch_now_ns(void)
+{
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static inline void pbch_atomic_update_max(uint64_t *dst, uint64_t val)
+{
+  uint64_t cur = __atomic_load_n(dst, __ATOMIC_RELAXED);
+  while (val > cur && !__atomic_compare_exchange_n(dst, &cur, val, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+  }
+}
+
 /* Description: Generates PBCH LLRs from frequency domain signal for one OFDM symbol.
                 Generates PBCH time domain channel response.
    Returns    : SSB index if symbol contains SSB. Else returns -1. */
-int nr_process_pbch_symbol(PHY_VARS_NR_UE *ue,
-                           const UE_nr_rxtx_proc_t *proc,
-                           const int symbol,
-                           const int ssbIndexIn,
-                           c16_t dl_ch_estimates_time[ue->frame_parms.nb_antennas_rx][ue->frame_parms.ofdm_symbol_size],
-                           c16_t *dl_ch_estimates_symbol,
-                           int16_t pbch_e_rx[NR_POLAR_PBCH_E],
-                           uint8_t *log2_maxh)
+static int nr_process_pbch_symbol_timed(PHY_VARS_NR_UE *ue,
+                                        const UE_nr_rxtx_proc_t *proc,
+                                        const int symbol,
+                                        const int ssbIndexIn,
+                                        c16_t dl_ch_estimates_time[ue->frame_parms.nb_antennas_rx][ue->frame_parms.ofdm_symbol_size],
+                                        c16_t *dl_ch_estimates_symbol,
+                                        int16_t pbch_e_rx[NR_POLAR_PBCH_E],
+                                        uint8_t *log2_maxh,
+                                        uint64_t *ce_ns_acc)
 {
   NR_DL_FRAME_PARMS *fp = &ue->frame_parms;
   const int symbIdxInFrame = symbol + NR_SYMBOLS_PER_SLOT * proc->nr_slot_rx;
@@ -974,6 +1004,8 @@ int nr_process_pbch_symbol(PHY_VARS_NR_UE *ue,
 
   const int nid = fp->Nid_cell;
   const int ssb_start_subcarrier = fp->ssb_start_subcarrier;
+  const uint n_hf = (fp->Lmax == 4 && symbIdxInFrame > (fp->slots_per_frame * NR_SYMBOLS_PER_SLOT / 2)) ? 1 : 0;
+  uint64_t ce_t0 = (ce_ns_acc != NULL) ? pbch_now_ns() : 0;
   for (int aarx = 0; aarx < fp->nb_antennas_rx; aarx++) {
     nr_pbch_channel_estimation(&ue->frame_parms,
                                NULL,
@@ -981,17 +1013,18 @@ int nr_process_pbch_symbol(PHY_VARS_NR_UE *ue,
                                proc,
                                relPbchSymb,
                                ssbIndex & 7,
-                               symbIdxInFrame > (fp->slots_per_frame * NR_SYMBOLS_PER_SLOT / 2),
+                               n_hf,
                                ssb_start_subcarrier,
                                rxdataF[aarx],
                                false,
                                nid);
-    // Get channel response to measure timing error
-    if ((fp->ssb_index == ssbIndex) && (relPbchSymb == NB_SYMBOLS_PBCH - 1)) {
-      // do ifft of channel estimate
+  }
+  if (ce_ns_acc != NULL)
+    *ce_ns_acc += pbch_now_ns() - ce_t0;
+  if ((fp->ssb_index == ssbIndex) && (relPbchSymb == NB_SYMBOLS_PBCH - 1)) {
+    for (int aarx = 0; aarx < fp->nb_antennas_rx; aarx++)
       freq2time(fp->ofdm_symbol_size, (int16_t *)&dl_ch_estimates[aarx], (int16_t *)dl_ch_estimates_time[aarx]);
-      UEscopeCopy(ue, pbchDlChEstimateTime, (void *)dl_ch_estimates_time, sizeof(c16_t), fp->nb_antennas_rx, fp->ofdm_symbol_size, 0);
-    }
+    UEscopeCopy(ue, pbchDlChEstimateTime, (void *)dl_ch_estimates_time, sizeof(c16_t), fp->nb_antennas_rx, fp->ofdm_symbol_size, 0);
   }
 
   // Copy current symbol estimate for FO estimation
@@ -1023,6 +1056,128 @@ int nr_process_pbch_symbol(PHY_VARS_NR_UE *ue,
   return ssbIndex;
 }
 
+int nr_process_pbch_symbol(PHY_VARS_NR_UE *ue,
+                           const UE_nr_rxtx_proc_t *proc,
+                           const int symbol,
+                           const int ssbIndexIn,
+                           c16_t dl_ch_estimates_time[ue->frame_parms.nb_antennas_rx][ue->frame_parms.ofdm_symbol_size],
+                           c16_t *dl_ch_estimates_symbol,
+                           int16_t pbch_e_rx[NR_POLAR_PBCH_E],
+                           uint8_t *log2_maxh)
+{
+  return nr_process_pbch_symbol_timed(ue,
+                                      proc,
+                                      symbol,
+                                      ssbIndexIn,
+                                      dl_ch_estimates_time,
+                                      dl_ch_estimates_symbol,
+                                      pbch_e_rx,
+                                      log2_maxh,
+                                      NULL);
+}
+
+static void pbch_report_stats(int pbch_success,
+                              const PHY_VARS_NR_UE *ue,
+                              const UE_nr_rxtx_proc_t *proc,
+                              int ssb_index,
+                              uint64_t ce_ns,
+                              uint64_t slot_ns)
+{
+  if (!pbch_stats_enabled())
+    return;
+
+  static uint64_t total = 0;
+  static uint64_t pass = 0;
+  static uint64_t fail = 0;
+  static uint64_t total_ce_ns = 0;
+  static uint64_t max_ce_ns = 0;
+  static uint64_t total_slot_ns = 0;
+  static uint64_t max_slot_ns = 0;
+  uint64_t t = __atomic_add_fetch(&total, 1, __ATOMIC_RELAXED);
+  uint64_t p = (pbch_success == 0) ? __atomic_add_fetch(&pass, 1, __ATOMIC_RELAXED)
+                                   : __atomic_load_n(&pass, __ATOMIC_RELAXED);
+  uint64_t f = (pbch_success != 0) ? __atomic_add_fetch(&fail, 1, __ATOMIC_RELAXED)
+                                   : __atomic_load_n(&fail, __ATOMIC_RELAXED);
+  uint64_t sum_ce = __atomic_add_fetch(&total_ce_ns, ce_ns, __ATOMIC_RELAXED);
+  uint64_t sum_slot = __atomic_add_fetch(&total_slot_ns, slot_ns, __ATOMIC_RELAXED);
+  pbch_atomic_update_max(&max_ce_ns, ce_ns);
+  pbch_atomic_update_max(&max_slot_ns, slot_ns);
+  uint64_t m_ce = __atomic_load_n(&max_ce_ns, __ATOMIC_RELAXED);
+  uint64_t m_slot = __atomic_load_n(&max_slot_ns, __ATOMIC_RELAXED);
+  if (pbch_success != 0 || t <= 5 || (t % 10) == 0) {
+    LOG_I(PHY,
+          "PBCH tracking stats (mode=%s): total=%lu pass=%lu fail=%lu pass_rate=%.2f%% "
+          "ce_us(avg=%.2f last=%.2f max=%.2f) slot_us(avg=%.2f last=%.2f max=%.2f) "
+          "(frame=%d slot=%d ssb=%d rsrp=%d dBm cfo=%.1f Hz)\n",
+          nr_pbch_use_yednn() ? "YeDNN" : "FIR",
+          (unsigned long)t,
+          (unsigned long)p,
+          (unsigned long)f,
+          100.0 * (double)p / (double)t,
+          (double)sum_ce / ((double)t * 1000.0),
+          (double)ce_ns / 1000.0,
+          (double)m_ce / 1000.0,
+          (double)sum_slot / ((double)t * 1000.0),
+          (double)slot_ns / 1000.0,
+          (double)m_slot / 1000.0,
+          proc->frame_rx,
+          proc->nr_slot_rx,
+          ssb_index,
+          ue->measurements.ssb_rsrp_dBm[ssb_index],
+          ue->freq_offset);
+  }
+}
+
+static int pbch_decode_and_sync(PHY_VARS_NR_UE *UE,
+                                const UE_nr_rxtx_proc_t *proc,
+                                int ssbIndex,
+                                const c16_t pbch_ch_est_sym1[NR_PBCH_NUM_RB * NR_NB_SC_PER_RB],
+                                const c16_t pbch_ch_est_sym3[NR_PBCH_NUM_RB * NR_NB_SC_PER_RB],
+                                const c16_t pbch_ch_est_time[UE->frame_parms.nb_antennas_rx][UE->frame_parms.ofdm_symbol_size],
+                                int16_t pbch_e_rx[NR_POLAR_PBCH_E],
+                                uint64_t ce_ns,
+                                uint64_t slot_t0)
+{
+  int sampleShift = INT_MAX;
+  fapiPbch_t pbchResult; // TODO: Not used anywhere. To be cleaned later
+  int hfb, ssb_idx, symb_offset = 0;
+  const int nid = UE->frame_parms.Nid_cell;
+  const int pbchSuccess =
+      nr_pbch_decode(UE, &UE->frame_parms, proc, ssbIndex, nid, pbch_e_rx, &hfb, &ssb_idx, &symb_offset, &pbchResult);
+  if (pbchSuccess != 0)
+    LOG_E(PHY, "Frame %d, slot %d, SSB Index %d. Error decoding PBCH!\n", proc->frame_rx, proc->nr_slot_rx, ssbIndex);
+  else
+    T(T_NRUE_PHY_MIB, T_INT(proc->frame_rx), T_INT(proc->nr_slot_rx), T_INT(ssbIndex), T_BUFFER(pbchResult.decoded_output, 3));
+
+  if (pbch_stats_enabled()) {
+    const uint64_t slot_ns = (slot_t0 != 0) ? (pbch_now_ns() - slot_t0) : 0;
+    pbch_report_stats(pbchSuccess, UE, proc, ssbIndex, ce_ns, slot_ns);
+  }
+
+  // Measure timing offset if PBCH is present in slot
+  if (UE->no_timing_correction == 0 && pbchSuccess == 0) {
+    sampleShift = nr_adjust_synch_ue(&UE->frame_parms, UE, pbch_ch_est_time, proc->frame_rx, proc->nr_slot_rx, 16384);
+  }
+
+  // Continuous FO estimation and compensation
+  if (get_nrUE_params()->cont_fo_comp && pbchSuccess == 0) {
+    double freq_offset = nr_ue_pbch_freq_offset(&UE->frame_parms, pbch_ch_est_sym1, pbch_ch_est_sym3);
+    LOG_D(PHY,
+          "compensated freq offset = %.3f Hz, detected residual freq offset = %.3f Hz, accumulated freq offset = %.3f Hz\n",
+          UE->freq_offset,
+          freq_offset,
+          UE->freq_off_acc);
+
+    // PI controller
+    const double PID_P = get_nrUE_params()->freq_sync_P;
+    const double PID_I = get_nrUE_params()->freq_sync_I;
+    UE->freq_offset += freq_offset * PID_P + UE->freq_off_acc * PID_I;
+    UE->freq_off_acc += freq_offset;
+  }
+
+  return sampleShift;
+}
+
 static int pbch_process(PHY_VARS_NR_UE *UE,
                         const UE_nr_rxtx_proc_t *proc,
                         const int symbol,
@@ -1031,7 +1186,9 @@ static int pbch_process(PHY_VARS_NR_UE *UE,
                         c16_t pbch_ch_est_time[UE->frame_parms.nb_antennas_rx][UE->frame_parms.ofdm_symbol_size],
                         int16_t pbch_e_rx[NR_POLAR_PBCH_E],
                         int *pbchSymbCnt,
-                        uint8_t *log2_maxh)
+                        uint8_t *log2_maxh,
+                        uint64_t *ce_ns_acc,
+                        uint64_t slot_t0)
 {
   int sampleShift = INT_MAX;
 
@@ -1044,46 +1201,116 @@ static int pbch_process(PHY_VARS_NR_UE *UE,
   else if (*pbchSymbCnt == 2)
     cur_pbch_est = pbch_ch_est_sym3;
 
-  *ssbIndex = nr_process_pbch_symbol(UE, proc, symbol, *ssbIndex, pbch_ch_est_time, cur_pbch_est, pbch_e_rx, log2_maxh);
+  *ssbIndex =
+      nr_process_pbch_symbol_timed(UE, proc, symbol, *ssbIndex, pbch_ch_est_time, cur_pbch_est, pbch_e_rx, log2_maxh, ce_ns_acc);
   // If valid PBCH symbol, increment symbol count.
   if (*ssbIndex > -1)
     (*pbchSymbCnt)++;
   // Current symbol is last PBCH symbol, decode it.
   if (*pbchSymbCnt == 3) {
     if (*ssbIndex == UE->frame_parms.ssb_index) {
-      fapiPbch_t pbchResult; // TODO: Not used anywhere. To be cleaned later
-      int hfb, ssb_idx, symb_offset = 0;
-      const int nid = UE->frame_parms.Nid_cell;
-      const int pbchSuccess =
-          nr_pbch_decode(UE, &UE->frame_parms, proc, *ssbIndex, nid, pbch_e_rx, &hfb, &ssb_idx, &symb_offset, &pbchResult);
-      if (pbchSuccess != 0)
-        LOG_E(PHY, "Frame %d, slot %d, SSB Index %d. Error decoding PBCH!\n", proc->frame_rx, proc->nr_slot_rx, *ssbIndex);
-      else
-        T(T_NRUE_PHY_MIB, T_INT(proc->frame_rx), T_INT(proc->nr_slot_rx), T_INT(*ssbIndex), T_BUFFER(pbchResult.decoded_output, 3));
-      // Measure timing offset if PBCH is present in slot
-      if (UE->no_timing_correction == 0 && pbchSuccess == 0) {
-        sampleShift = nr_adjust_synch_ue(&UE->frame_parms, UE, pbch_ch_est_time, proc->frame_rx, proc->nr_slot_rx, 16384);
-      }
-
-      // Continuous FO estimation and compensation
-      if (get_nrUE_params()->cont_fo_comp && pbchSuccess == 0) {
-        double freq_offset = nr_ue_pbch_freq_offset(&UE->frame_parms, pbch_ch_est_sym1, pbch_ch_est_sym3);
-        LOG_D(PHY,
-              "compensated freq offset = %.3f Hz, detected residual freq offset = %.3f Hz, accumulated freq offset = %.3f Hz\n",
-              UE->freq_offset,
-              freq_offset,
-              UE->freq_off_acc);
-
-        // PI controller
-        const double PID_P = get_nrUE_params()->freq_sync_P;
-        const double PID_I = get_nrUE_params()->freq_sync_I;
-        UE->freq_offset += freq_offset * PID_P + UE->freq_off_acc * PID_I;
-        UE->freq_off_acc += freq_offset;
-      }
+      const uint64_t ce_ns = (ce_ns_acc != NULL) ? *ce_ns_acc : 0;
+      sampleShift =
+          pbch_decode_and_sync(UE, proc, *ssbIndex, pbch_ch_est_sym1, pbch_ch_est_sym3, pbch_ch_est_time, pbch_e_rx, ce_ns, slot_t0);
     }
+    if (ce_ns_acc != NULL)
+      *ce_ns_acc = 0;
     *pbchSymbCnt = 0; // For next SSB index
     *ssbIndex = -1;
   }
+  return sampleShift;
+}
+
+static int pbch_process_yednn_slot(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc)
+{
+  NR_DL_FRAME_PARMS *fp = &ue->frame_parms;
+  const int nb_ant = fp->nb_antennas_rx;
+  const int symb_sz = fp->ofdm_symbol_size;
+  const bool stats_on = pbch_stats_enabled();
+  const uint64_t slot_t0 = stats_on ? pbch_now_ns() : 0;
+  int sampleShift = INT_MAX;
+
+  __attribute__((aligned(32))) c16_t rxdataF_pbch[3][nb_ant][symb_sz];
+  __attribute__((aligned(32))) c16_t dl_ch_estimates_pbch[3][nb_ant][symb_sz];
+  __attribute__((aligned(32))) c16_t pbch_ch_est_time[nb_ant][symb_sz];
+  int16_t pbch_e_rx[NR_POLAR_PBCH_E];
+  int pbchSymbCnt = 0;
+  int ssbIndex = -1;
+  uint8_t log2_maxh = 0;
+
+  for (int symbol = 0; symbol < fp->symbols_per_slot; symbol++) {
+    const int symbIdxInFrame = symbol + NR_SYMBOLS_PER_SLOT * proc->nr_slot_rx;
+    if (ssbIndex < 0)
+      ssbIndex = get_ssb_index_in_symbol(ue, symbIdxInFrame, proc->nr_slot_rx, proc->frame_rx);
+    if (ssbIndex < 0)
+      continue;
+
+    const int startPbchSymb = nr_get_ssb_start_symbol(fp, ssbIndex) + 1;
+    const int startPbchSymbHf = startPbchSymb + (fp->slots_per_frame * NR_SYMBOLS_PER_SLOT / 2);
+    const bool is_hf2 = symbIdxInFrame > (fp->slots_per_frame * NR_SYMBOLS_PER_SLOT / 2);
+    const int relPbchSymb = is_hf2 ? (symbIdxInFrame - startPbchSymbHf) : (symbIdxInFrame - startPbchSymb);
+    DevAssert(relPbchSymb >= 0 && relPbchSymb < 3);
+
+    {
+      __attribute__((aligned(32))) c16_t tmp[nb_ant][fp->samples_per_slot_wCP];
+      nr_slot_fep(ue, fp, proc->nr_slot_rx, symbol, tmp, link_type_dl, 0, ue->common_vars.rxdata);
+      for (int aarx = 0; aarx < nb_ant; aarx++)
+        memcpy(rxdataF_pbch[relPbchSymb][aarx], tmp[aarx] + symbol * symb_sz, sizeof(c16_t) * symb_sz);
+    }
+
+    if (relPbchSymb == 1) {
+      nr_ue_ssb_rsrp_measurements(ue, ssbIndex, proc, rxdataF_pbch[1]);
+      nr_ue_rrc_measurements(ue, proc, rxdataF_pbch[1]);
+      if (ue->measurements.ssb_rsrp_dBm[ssbIndex] > ue->measurements.ssb_rsrp_dBm[fp->ssb_index])
+        fp->ssb_index = ssbIndex;
+    }
+
+    pbchSymbCnt++;
+    if (pbchSymbCnt == 3) {
+      if (ssbIndex == fp->ssb_index) {
+        const uint n_hf = (fp->Lmax == 4 && is_hf2) ? 1 : 0;
+        const uint64_t ce_t0 = stats_on ? pbch_now_ns() : 0;
+        nr_pbch_channel_estimation_yednn(fp,
+                                         dl_ch_estimates_pbch,
+                                         ssbIndex & 7,
+                                         n_hf,
+                                         fp->ssb_start_subcarrier,
+                                         rxdataF_pbch,
+                                         fp->Nid_cell);
+        const uint64_t ce_ns = stats_on ? (pbch_now_ns() - ce_t0) : 0;
+        for (int aarx = 0; aarx < nb_ant; aarx++)
+          freq2time(symb_sz, (int16_t *)&dl_ch_estimates_pbch[2][aarx], (int16_t *)pbch_ch_est_time[aarx]);
+        UEscopeCopy(ue, pbchDlChEstimateTime, (void *)pbch_ch_est_time, sizeof(c16_t), nb_ant, symb_sz, 0);
+
+        for (int t = 0; t < 3; t++) {
+          nr_generate_pbch_llr(ue,
+                               proc,
+                               fp,
+                               t + 1,
+                               ssbIndex,
+                               fp->Nid_cell,
+                               fp->ssb_start_subcarrier,
+                               rxdataF_pbch[t],
+                               dl_ch_estimates_pbch[t],
+                               pbch_e_rx,
+                               &log2_maxh);
+        }
+        const int pbch_sampleShift = pbch_decode_and_sync(ue,
+                                                          proc,
+                                                          ssbIndex,
+                                                          dl_ch_estimates_pbch[0][0],
+                                                          dl_ch_estimates_pbch[2][0],
+                                                          pbch_ch_est_time,
+                                                          pbch_e_rx,
+                                                          ce_ns,
+                                                          slot_t0);
+        sampleShift = (sampleShift == INT_MAX) ? pbch_sampleShift : sampleShift;
+      }
+      pbchSymbCnt = 0;
+      ssbIndex = -1;
+    }
+  }
+
   return sampleShift;
 }
 
@@ -1122,7 +1349,9 @@ int pbch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_da
   LOG_D(PHY," ****** start RX-Chain for Frame.Slot %d.%d ******  \n",
         frame_rx%1024, nr_slot_rx);
 
-  {
+  if (nr_pbch_use_yednn()) {
+    sampleShift = pbch_process_yednn_slot(ue, proc);
+  } else {
     int pbchSymbCnt = 0;
     __attribute__((aligned(32))) c16_t pbch_ch_est_time[ue->frame_parms.nb_antennas_rx][ue->frame_parms.ofdm_symbol_size];
     int16_t pbch_e_rx[NR_POLAR_PBCH_E];
@@ -1131,10 +1360,22 @@ int pbch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_da
 
     int ssbIndex = -1;
     uint8_t log2_maxh = 0;
+    const bool stats_on = pbch_stats_enabled();
+    const uint64_t slot_t0 = stats_on ? pbch_now_ns() : 0;
+    uint64_t ce_ns_acc = 0;
     // TODO: Remove loopover symbols when symbol based receiver is fully integrated.
     for (int symbol = 0; symbol < fp->symbols_per_slot; symbol++) {
-      const int pbch_sampleShift =
-          pbch_process(ue, proc, symbol, &ssbIndex, pbch_ch_est_sym1, pbch_ch_est_time, pbch_e_rx, &pbchSymbCnt, &log2_maxh);
+      const int pbch_sampleShift = pbch_process(ue,
+                                                proc,
+                                                symbol,
+                                                &ssbIndex,
+                                                pbch_ch_est_sym1,
+                                                pbch_ch_est_time,
+                                                pbch_e_rx,
+                                                &pbchSymbCnt,
+                                                &log2_maxh,
+                                                stats_on ? &ce_ns_acc : NULL,
+                                                slot_t0);
       // To prevent overwrite estimated shift by consecutive symbol calls
       sampleShift = (sampleShift == INT_MAX) ? pbch_sampleShift : sampleShift;
     }
