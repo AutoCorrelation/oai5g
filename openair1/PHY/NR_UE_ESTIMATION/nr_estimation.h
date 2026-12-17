@@ -56,6 +56,18 @@ int nr_pbch_channel_estimation(const NR_DL_FRAME_PARMS *frame_parms,
                                bool sidelink,
                                uint Nid);
 
+typedef enum {
+  NR_PBCH_CE_FIR = 0,
+  NR_PBCH_CE_YEDNN = 1,
+  NR_PBCH_CE_SP_SEPMIXER_V2_L1 = 2,
+  NR_PBCH_CE_SP_SEPMIXER_V2_L2 = 3,
+  NR_PBCH_CE_MLP_MIXER_L1 = 4,
+} nr_pbch_ce_mode_t;
+
+nr_pbch_ce_mode_t nr_pbch_get_ce_mode(void);
+const char *nr_pbch_ce_mode_name(nr_pbch_ce_mode_t mode);
+void nr_pbch_set_ce_mode(nr_pbch_ce_mode_t mode);
+
 bool nr_pbch_use_yednn(void);
 
 int nr_pbch_channel_estimation_yednn(const NR_DL_FRAME_PARMS *frame_parms,

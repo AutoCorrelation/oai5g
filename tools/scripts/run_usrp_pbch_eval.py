@@ -23,7 +23,8 @@ class PBCHEvaluator:
     def __init__(self, args):
         self.args = args
         self.repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
-        self.modem_bin = os.path.join(self.repo_root, "build", "nr-uesoftmodem")
+        self.build_dir = os.path.join(self.repo_root, args.build_dir)
+        self.modem_bin = os.path.join(self.build_dir, "nr-uesoftmodem")
         
         self.total_attempts = 0
         self.crc_passed = 0
@@ -41,7 +42,7 @@ class PBCHEvaluator:
             print("Please build it first: cd build && ninja nr-uesoftmodem oai_usrpdevif")
             sys.exit(1)
 
-        usrp_lib = os.path.join(self.repo_root, "build", "liboai_device.so")
+        usrp_lib = os.path.join(self.build_dir, "liboai_device.so")
         if not os.path.exists(usrp_lib):
             print(f"[ERROR] USRP library not found at: {usrp_lib}")
             print("Please build it first: cd build && ninja oai_usrpdevif")
@@ -58,11 +59,12 @@ class PBCHEvaluator:
             "--ue-nb-ant-rx", str(self.args.ant_rx),
             "--ue-nb-ant-tx", str(ant_tx),
             "--ue-rxgain", str(int(self.args.rxgain)),
-            "-E",  # 3/4 sampling to prevent USB 3.0 overflow on B210
             "--ue-fo-compensation",  # Carrier frequency offset compensation
             "--non-stop",  # Keep synchronizing even if PBCH fails consecutively
             "--usrp-args", self.args.usrp_args,
         ]
+        if not getattr(self.args, "no_threequarter_fs", False):
+            cmd.append("-E")
 
         if self.args.conf and os.path.exists(self.args.conf):
             cmd.extend(["-O", self.args.conf])
@@ -104,7 +106,10 @@ class PBCHEvaluator:
         ant_mode = "MIMO/MRC" if self.args.ant_rx > 1 else "SISO"
         print(f" Antenna Configuration  : {self.args.ant_rx}x{ant_tx} {ant_mode} (USRP B210)")
         print(f" RX Gain                : {self.args.rxgain} dB")
-        ch_est_name = "LMMSE" if getattr(self.args, "pbch_ch_est", 0) == 1 else "FIR (Legacy)"
+        if getattr(self.args, "ce_mode", None):
+            ch_est_name = self.args.ce_mode
+        else:
+            ch_est_name = "LMMSE" if getattr(self.args, "pbch_ch_est", 0) == 1 else "FIR (Legacy)"
         print(f" Channel Estimation     : {ch_est_name}")
         print("-" * 74)
         print(f" Total PBCH Attempts    : {self.total_attempts}")
@@ -156,9 +161,11 @@ class PBCHEvaluator:
         self.start_time = time.time()
 
         env = os.environ.copy()
-        build_dir = os.path.join(self.repo_root, "build")
+        build_dir = self.build_dir
         existing_ld = env.get("LD_LIBRARY_PATH", "")
         env["LD_LIBRARY_PATH"] = f"{build_dir}:{existing_ld}" if existing_ld else build_dir
+        if getattr(self.args, "ce_mode", None):
+            env["OAI_PBCH_CE_MODE"] = self.args.ce_mode
 
         proc = subprocess.Popen(
             cmd,
@@ -302,6 +309,13 @@ def main():
                         help="Number of TX antennas (1 or 2, default: same as RX)")
     parser.add_argument("--pbch-ch-est", type=int, default=0, choices=[0, 1],
                         help="PBCH channel estimation algorithm: 0=legacy FIR, 1=LMMSE (default: 0)")
+    parser.add_argument("--ce-mode", type=str, default=None,
+                        choices=["fir", "yednn", "sp_l1", "sp_l2", "mlp_mixer"],
+                        help="OAI_PBCH_CE_MODE selector for AI/FIR PBCH channel estimation")
+    parser.add_argument("--build-dir", type=str, default="build",
+                        help="Build directory containing nr-uesoftmodem (default: build)")
+    parser.add_argument("--no-threequarter-fs", action="store_true", default=False,
+                        help="Disable -E (3/4 sampling), recommended for 51 PRB (30.72 MSps)")
     parser.add_argument("--extra-args", type=str, default="",
                         help="Additional arguments to pass to nr-uesoftmodem")
 

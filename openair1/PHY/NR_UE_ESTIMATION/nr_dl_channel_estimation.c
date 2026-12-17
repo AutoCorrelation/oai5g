@@ -5,11 +5,14 @@
 #include "assertions.h"
 #include "nr_common.h"
 #include "platform_types.h"
+#include <ctype.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include "dlce_yednn.h"
+#include "nr_ssb_ce_oai.h"
 #include "nr_estimation.h"
 #include "PHY/NR_REFSIG/nr_refsig.h"
 #include "PHY/NR_REFSIG/nr_mod_table.h"
@@ -686,16 +689,165 @@ int nr_pbch_channel_estimation(const NR_DL_FRAME_PARMS *frame_parms,
   return(0);
 }
 
+static int g_pbch_ce_mode_cached = -1;
+
+static bool ascii_ieq(const char *a, const char *b)
+{
+  if (!a || !b)
+    return false;
+  while (*a && *b) {
+    if (tolower((unsigned char)*a) != tolower((unsigned char)*b))
+      return false;
+    a++;
+    b++;
+  }
+  return *a == '\0' && *b == '\0';
+}
+
+const char *nr_pbch_ce_mode_name(nr_pbch_ce_mode_t mode)
+{
+  switch (mode) {
+    case NR_PBCH_CE_YEDNN:
+      return "YeDNN";
+    case NR_PBCH_CE_SP_SEPMIXER_V2_L1:
+      return "SP-SepMixer-v2-L1";
+    case NR_PBCH_CE_SP_SEPMIXER_V2_L2:
+      return "SP-SepMixer-v2-L2";
+    case NR_PBCH_CE_MLP_MIXER_L1:
+      return "MLP-Mixer-L1";
+    case NR_PBCH_CE_FIR:
+    default:
+      return "FIR";
+  }
+}
+
+void nr_pbch_set_ce_mode(nr_pbch_ce_mode_t mode)
+{
+  __atomic_store_n(&g_pbch_ce_mode_cached, (int)mode, __ATOMIC_RELEASE);
+}
+
+nr_pbch_ce_mode_t nr_pbch_get_ce_mode(void)
+{
+  int v = __atomic_load_n(&g_pbch_ce_mode_cached, __ATOMIC_ACQUIRE);
+  if (v < 0) {
+    const char *mode_env = getenv("OAI_PBCH_CE_MODE");
+    if (mode_env != NULL && mode_env[0] != '\0') {
+      if (ascii_ieq(mode_env, "fir") || strcmp(mode_env, "0") == 0)
+        v = NR_PBCH_CE_FIR;
+      else if (ascii_ieq(mode_env, "yednn") || strcmp(mode_env, "1") == 0)
+        v = NR_PBCH_CE_YEDNN;
+      else if (ascii_ieq(mode_env, "sp_l1") || ascii_ieq(mode_env, "sp_sepmixer_v2_l1") || strcmp(mode_env, "2") == 0)
+        v = NR_PBCH_CE_SP_SEPMIXER_V2_L1;
+      else if (ascii_ieq(mode_env, "sp_l2") || ascii_ieq(mode_env, "sp_sepmixer_v2_l2") || strcmp(mode_env, "3") == 0)
+        v = NR_PBCH_CE_SP_SEPMIXER_V2_L2;
+      else if (ascii_ieq(mode_env, "mlp_mixer") || ascii_ieq(mode_env, "mlp_mixer_l1") || ascii_ieq(mode_env, "mlp_mixer_l1_s48")
+               || strcmp(mode_env, "4") == 0)
+        v = NR_PBCH_CE_MLP_MIXER_L1;
+      else
+        v = NR_PBCH_CE_FIR;
+    } else {
+      const char *env = getenv("OAI_PBCH_YEDNN");
+      v = (env != NULL && atoi(env) != 0) ? NR_PBCH_CE_YEDNN : NR_PBCH_CE_FIR;
+    }
+    __atomic_store_n(&g_pbch_ce_mode_cached, v, __ATOMIC_RELEASE);
+  }
+  return (nr_pbch_ce_mode_t)v;
+}
+
 bool nr_pbch_use_yednn(void)
 {
-  static int cached = -1;
-  int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
-  if (v < 0) {
-    const char *env = getenv("OAI_PBCH_YEDNN");
-    v = (env != NULL && atoi(env) != 0) ? 1 : 0;
-    __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+  return nr_pbch_get_ce_mode() != NR_PBCH_CE_FIR;
+}
+
+static nr_ssb_ce_ctx_t g_ssb_ce_ctx_sp_l1;
+static nr_ssb_ce_ctx_t g_ssb_ce_ctx_sp_l2;
+static nr_ssb_ce_ctx_t g_ssb_ce_ctx_mlp_l1;
+static pthread_once_t g_ssb_ce_once = PTHREAD_ONCE_INIT;
+static int g_ssb_ce_init_rc = NR_SSB_CE_ERR_BAD_MODEL;
+
+static void init_ssb_ce_contexts(void)
+{
+  int rc1 = nr_ssb_ce_init_builtin(&g_ssb_ce_ctx_sp_l1, NR_SSB_CE_SP_SEPMIXER_V2_L1);
+  int rc2 = nr_ssb_ce_init_builtin(&g_ssb_ce_ctx_sp_l2, NR_SSB_CE_SP_SEPMIXER_V2_L2);
+  int rc3 = nr_ssb_ce_init_builtin(&g_ssb_ce_ctx_mlp_l1, NR_SSB_CE_MLP_MIXER_L1);
+  g_ssb_ce_init_rc = (rc1 == NR_SSB_CE_OK && rc2 == NR_SSB_CE_OK && rc3 == NR_SSB_CE_OK) ? NR_SSB_CE_OK : NR_SSB_CE_ERR_BAD_MODEL;
+}
+
+static const nr_ssb_ce_ctx_t *get_ssb_ce_ctx(nr_pbch_ce_mode_t mode)
+{
+  pthread_once(&g_ssb_ce_once, init_ssb_ce_contexts);
+  if (g_ssb_ce_init_rc != NR_SSB_CE_OK)
+    return NULL;
+  switch (mode) {
+    case NR_PBCH_CE_SP_SEPMIXER_V2_L1:
+      return &g_ssb_ce_ctx_sp_l1;
+    case NR_PBCH_CE_SP_SEPMIXER_V2_L2:
+      return &g_ssb_ce_ctx_sp_l2;
+    case NR_PBCH_CE_MLP_MIXER_L1:
+      return &g_ssb_ce_ctx_mlp_l1;
+    default:
+      return NULL;
   }
-  return v != 0;
+}
+
+static int nr_pbch_channel_estimation_ssb_ce_oai(
+    const nr_ssb_ce_ctx_t *ctx,
+    const NR_DL_FRAME_PARMS *frame_parms,
+    c16_t dl_ch_estimates[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size],
+    uint ssb_index,
+    uint n_hf,
+    int ssb_start_subcarrier,
+    const c16_t rxdataF_pbch[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size],
+    uint Nid)
+{
+  static _Thread_local nr_ssb_ce_workspace_t tls_ws;
+  const int symb_sz = frame_parms->ofdm_symbol_size;
+  const int nb_ant = frame_parms->nb_antennas_rx;
+  const uint8_t i_bar_ssb = (uint8_t)((frame_parms->Lmax == 4) ? ((ssb_index & 3U) + 4U * (n_hf & 1U)) : (ssb_index & 7U));
+
+  NR_SSB_ALIGN32 nr_cf32_t h_est_576[nb_ant][NR_SSB_PBCH_RE];
+  float max_abs = 0.0f;
+
+  for (int aarx = 0; aarx < nb_ant; aarx++) {
+    for (int s = 0; s < NR_SSB_PBCH_SYMS; s++) {
+      const c16_t *sym = rxdataF_pbch[s][aarx];
+      nr_cf32_t *dst = tls_ws.rx_pbch_3x240 + (size_t)s * NR_SSB_SC;
+      for (int k = 0; k < NR_SSB_SC; k++) {
+        const int sc = ssb_start_subcarrier + k;
+        dst[k].r = (float)sym[sc].r;
+        dst[k].i = (float)sym[sc].i;
+      }
+    }
+    int rc = nr_ssb_ce_estimate_f32(ctx, tls_ws.rx_pbch_3x240, (uint16_t)Nid, i_bar_ssb, h_est_576[aarx], &tls_ws);
+    if (rc != NR_SSB_CE_OK) {
+      for (int t = 0; t < 3; t++) {
+        for (int a = 0; a < nb_ant; a++)
+          memset(dl_ch_estimates[t][a], 0, (size_t)symb_sz * sizeof(c16_t));
+      }
+      return -1;
+    }
+    for (int i = 0; i < NR_SSB_PBCH_RE; i++) {
+      float ar = fabsf(h_est_576[aarx][i].r);
+      float ai = fabsf(h_est_576[aarx][i].i);
+      if (ar > max_abs)
+        max_abs = ar;
+      if (ai > max_abs)
+        max_abs = ai;
+    }
+  }
+
+  const float out_scale = (max_abs > 32767.0f) ? (32767.0f / max_abs) : 1.0f;
+  nr_c16_t h_3x240[NR_SSB_PBCH_SYMS * NR_SSB_SC];
+  for (int aarx = 0; aarx < nb_ant; aarx++) {
+    nr_ssb_scatter_576_to_3x240_c16(h_est_576[aarx], out_scale, h_3x240);
+    for (int t = 0; t < 3; t++) {
+      c16_t *dl_ch = dl_ch_estimates[t][aarx];
+      memcpy(dl_ch, &h_3x240[t * NR_SSB_SC], (size_t)NR_SSB_SC * sizeof(c16_t));
+      if (symb_sz > NR_SSB_SC)
+        memset(&dl_ch[NR_SSB_SC], 0, (size_t)(symb_sz - NR_SSB_SC) * sizeof(c16_t));
+    }
+  }
+  return 0;
 }
 
 static void extract_pbch_ls_pilots(const NR_DL_FRAME_PARMS *frame_parms,
@@ -746,6 +898,19 @@ int nr_pbch_channel_estimation_yednn(const NR_DL_FRAME_PARMS *frame_parms,
         memset(dl_ch_estimates[t][aarx], 0, (size_t)symb_sz * sizeof(c16_t));
     }
     return -1;
+  }
+
+  const nr_pbch_ce_mode_t mode = nr_pbch_get_ce_mode();
+  const nr_ssb_ce_ctx_t *ssb_ce_ctx = get_ssb_ce_ctx(mode);
+  if (ssb_ce_ctx != NULL) {
+    return nr_pbch_channel_estimation_ssb_ce_oai(ssb_ce_ctx,
+                                                 frame_parms,
+                                                 dl_ch_estimates,
+                                                 ssb_index,
+                                                 n_hf,
+                                                 ssb_start_subcarrier,
+                                                 rxdataF_pbch,
+                                                 Nid);
   }
 
   const uint *gold_seq = nr_gold_pbch(frame_parms->Lmax, Nid, n_hf, ssb_index);

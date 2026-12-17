@@ -1038,7 +1038,8 @@ add_library(PHY_NR_NO_AVX_256 ${PHY_NR_SRC})
 target_link_libraries(PHY_NR_NO_AVX_256 PHY_NR_COMMON nr_phy_common_no_avx_256 nr_common)
 target_compile_definitions(PHY_NR_NO_AVX_256 PUBLIC USE_128BIT)
 
-target_link_libraries(PHY_NR_UE asn1_nr_rrc_hdrs nr_phy_common nr_common UTIL polar smallblock)
+add_subdirectory(${OPENAIR1_DIR}/PHY/NR_UE_ESTIMATION/nr_ssb_ce_oai)
+target_link_libraries(PHY_NR_UE asn1_nr_rrc_hdrs nr_phy_common nr_common UTIL polar smallblock nr_ssb_ce_oai)
 target_include_directories(PHY_NR_UE PRIVATE "${OPENAIR_DIR}/c_oai")
 set_source_files_properties(${OPENAIR_DIR}/c_oai/dlce_yednn.c PROPERTIES COMPILE_OPTIONS "-O3;-march=native;-ffast-math")
 
@@ -1980,6 +1981,13 @@ target_link_libraries(nr_pbchsim PRIVATE
   m pthread ${T_LIB} ITTI dl physim_common
 )
 target_link_libraries(nr_pbchsim PRIVATE asn1_nr_rrc_hdrs asn1_lte_rrc_hdrs)
+
+add_executable(nr_ssb_dump_eval ${OPENAIR1_DIR}/SIMULATION/NR_PHY/nr_ssb_dump_eval.c)
+target_link_libraries(nr_ssb_dump_eval PRIVATE
+  -Wl,--start-group UTIL SIMU PHY_NR_COMMON PHY_NR PHY_NR_UE SCHED_NR_LIB CONFIG_LIB MAC_NR_COMMON -Wl,--end-group
+  m pthread ${T_LIB} ITTI dl physim_common
+)
+target_link_libraries(nr_ssb_dump_eval PRIVATE asn1_nr_rrc_hdrs asn1_lte_rrc_hdrs)
 
 add_executable(nr_psbchsim
   ${OPENAIR1_DIR}/SIMULATION/NR_PHY/psbchsim.c

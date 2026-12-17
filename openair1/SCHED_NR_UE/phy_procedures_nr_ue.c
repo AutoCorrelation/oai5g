@@ -1109,7 +1109,7 @@ static void pbch_report_stats(int pbch_success,
           "PBCH tracking stats (mode=%s): total=%lu pass=%lu fail=%lu pass_rate=%.2f%% "
           "ce_us(avg=%.2f last=%.2f max=%.2f) slot_us(avg=%.2f last=%.2f max=%.2f) "
           "(frame=%d slot=%d ssb=%d rsrp=%d dBm cfo=%.1f Hz)\n",
-          nr_pbch_use_yednn() ? "YeDNN" : "FIR",
+          nr_pbch_ce_mode_name(nr_pbch_get_ce_mode()),
           (unsigned long)t,
           (unsigned long)p,
           (unsigned long)f,
