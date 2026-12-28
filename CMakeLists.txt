@@ -768,6 +768,7 @@ target_link_libraries(SCHED_UE_LIB PRIVATE asn1_lte_rrc_hdrs asn1_nr_rrc_hdrs UT
 
 set(SCHED_SRC_NR_UE
   ${OPENAIR1_DIR}/SCHED_NR_UE/phy_procedures_nr_ue.c
+  ${OPENAIR1_DIR}/SCHED_NR_UE/pbch_shadow_eval.c
   ${OPENAIR1_DIR}/SCHED_NR_UE/phy_procedures_nr_ue_sl.c
   ${OPENAIR1_DIR}/SCHED_NR_UE/fapi_nr_ue_l1.c
   ${OPENAIR1_DIR}/SCHED_NR_UE/harq_nr.c
@@ -985,6 +986,7 @@ set(PHY_SRC_UE
   ${OPENAIR1_DIR}/PHY/NR_REFSIG/nr_gold_ue.c
   ${OPENAIR1_DIR}/PHY/NR_REFSIG/nr_gen_mod_table.c
   ${OPENAIR1_DIR}/PHY/NR_UE_ESTIMATION/nr_dl_channel_estimation.c
+  ${OPENAIR1_DIR}/PHY/NR_UE_ESTIMATION/nr_ssb_mixer_weights.c
   ${OPENAIR_DIR}/c_oai/dlce_yednn.c
   ${OPENAIR_DIR}/c_oai/yednn_weights.c
   ${OPENAIR1_DIR}/PHY/NR_UE_ESTIMATION/nr_adjust_synch_ue.c
@@ -1039,8 +1041,11 @@ target_link_libraries(PHY_NR_NO_AVX_256 PHY_NR_COMMON nr_phy_common_no_avx_256 n
 target_compile_definitions(PHY_NR_NO_AVX_256 PUBLIC USE_128BIT)
 
 add_subdirectory(${OPENAIR1_DIR}/PHY/NR_UE_ESTIMATION/nr_ssb_ce_oai)
-target_link_libraries(PHY_NR_UE asn1_nr_rrc_hdrs nr_phy_common nr_common UTIL polar smallblock nr_ssb_ce_oai)
-target_include_directories(PHY_NR_UE PRIVATE "${OPENAIR_DIR}/c_oai")
+set(NR_SSB_MIXER_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+add_subdirectory(${OPENAIR_DIR}/c_port ${CMAKE_CURRENT_BINARY_DIR}/c_port)
+target_compile_options(nr_ssb_mixer PRIVATE -O3 -march=native)
+target_link_libraries(PHY_NR_UE asn1_nr_rrc_hdrs nr_phy_common nr_common UTIL polar smallblock nr_ssb_ce_oai nr_ssb_mixer)
+target_include_directories(PHY_NR_UE PRIVATE "${OPENAIR_DIR}/c_oai" "${OPENAIR_DIR}/c_port/weights")
 set_source_files_properties(${OPENAIR_DIR}/c_oai/dlce_yednn.c PROPERTIES COMPILE_OPTIONS "-O3;-march=native;-ffast-math")
 
 if (ENABLE_LDPC_CUDA AND LDPC_GPU_BACKEND STREQUAL "HIP")

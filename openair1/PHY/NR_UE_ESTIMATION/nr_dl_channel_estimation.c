@@ -13,6 +13,7 @@
 #include <string.h>
 #include "dlce_yednn.h"
 #include "nr_ssb_ce_oai.h"
+#include "nr_ssb_mixer.h"
 #include "nr_estimation.h"
 #include "PHY/NR_REFSIG/nr_refsig.h"
 #include "PHY/NR_REFSIG/nr_mod_table.h"
@@ -715,6 +716,10 @@ const char *nr_pbch_ce_mode_name(nr_pbch_ce_mode_t mode)
       return "SP-SepMixer-v2-L2";
     case NR_PBCH_CE_MLP_MIXER_L1:
       return "MLP-Mixer-L1";
+    case NR_PBCH_CE_SPECTRAL_DELAY_12X3:
+      return "SpectralDelay-12x3";
+    case NR_PBCH_CE_PHASE_EQUIV_HYBRID:
+      return "PhaseEquiv-Hybrid";
     case NR_PBCH_CE_FIR:
     default:
       return "FIR";
@@ -743,6 +748,12 @@ nr_pbch_ce_mode_t nr_pbch_get_ce_mode(void)
       else if (ascii_ieq(mode_env, "mlp_mixer") || ascii_ieq(mode_env, "mlp_mixer_l1") || ascii_ieq(mode_env, "mlp_mixer_l1_s48")
                || strcmp(mode_env, "4") == 0)
         v = NR_PBCH_CE_MLP_MIXER_L1;
+      else if (ascii_ieq(mode_env, "spectral_delay") || ascii_ieq(mode_env, "spectral_delay_12x3") || ascii_ieq(mode_env, "sd12x3")
+               || strcmp(mode_env, "5") == 0)
+        v = NR_PBCH_CE_SPECTRAL_DELAY_12X3;
+      else if (ascii_ieq(mode_env, "phase_equiv") || ascii_ieq(mode_env, "phase_equiv_hybrid") || ascii_ieq(mode_env, "hybrid")
+               || strcmp(mode_env, "6") == 0)
+        v = NR_PBCH_CE_PHASE_EQUIV_HYBRID;
       else
         v = NR_PBCH_CE_FIR;
     } else {
@@ -850,6 +861,129 @@ static int nr_pbch_channel_estimation_ssb_ce_oai(
   return 0;
 }
 
+extern const float *nr_ssb_mixer_spectral_delay_weights(size_t *num_floats, float *lrelu_slope);
+extern const float *nr_ssb_mixer_phase_equiv_hybrid_weights(size_t *num_floats, float *lrelu_slope);
+
+static nr_ssb_mixer_model_t g_ssb_mixer_spec;
+static nr_ssb_mixer_model_t g_ssb_mixer_hyb;
+static pthread_once_t g_ssb_mixer_once = PTHREAD_ONCE_INIT;
+static int g_ssb_mixer_init_rc = -1;
+
+static void init_ssb_mixer_models(void)
+{
+  size_t n_spec = 0, n_hyb = 0;
+  float slope_spec = 0.2f, slope_hyb = 0.2f;
+  const float *w_spec = nr_ssb_mixer_spectral_delay_weights(&n_spec, &slope_spec);
+  const float *w_hyb = nr_ssb_mixer_phase_equiv_hybrid_weights(&n_hyb, &slope_hyb);
+  int rc1 = nr_ssb_mixer_init_from_buffer(&g_ssb_mixer_spec, NR_SSB_MIXER_SPECTRAL_DELAY_12X3, w_spec, n_spec, slope_spec);
+  int rc2 = nr_ssb_mixer_init_from_buffer(&g_ssb_mixer_hyb, NR_SSB_MIXER_PHASE_EQUIV_HYBRID, w_hyb, n_hyb, slope_hyb);
+  g_ssb_mixer_init_rc = (rc1 == 0 && rc2 == 0) ? 0 : -1;
+}
+
+static const nr_ssb_mixer_model_t *get_ssb_mixer_model(nr_pbch_ce_mode_t mode)
+{
+  pthread_once(&g_ssb_mixer_once, init_ssb_mixer_models);
+  if (g_ssb_mixer_init_rc != 0)
+    return NULL;
+  switch (mode) {
+    case NR_PBCH_CE_SPECTRAL_DELAY_12X3:
+      return &g_ssb_mixer_spec;
+    case NR_PBCH_CE_PHASE_EQUIV_HYBRID:
+      return &g_ssb_mixer_hyb;
+    default:
+      return NULL;
+  }
+}
+
+static int nr_pbch_channel_estimation_ssb_mixer(
+    const nr_ssb_mixer_model_t *model,
+    const NR_DL_FRAME_PARMS *frame_parms,
+    c16_t dl_ch_estimates[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size],
+    uint ssb_index,
+    uint n_hf,
+    int ssb_start_subcarrier,
+    const c16_t rxdataF_pbch[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size],
+    uint Nid)
+{
+  static _Thread_local nr_ssb_mixer_workspace_t tls_mixer_ws;
+  const int symb_sz = frame_parms->ofdm_symbol_size;
+  const int nb_ant = frame_parms->nb_antennas_rx;
+  const uint8_t i_bar_ssb = (uint8_t)((frame_parms->Lmax == 4) ? ((ssb_index & 3U) + 4U * (n_hf & 1U)) : (ssb_index & 7U));
+  const int v = (int)(Nid % 4U);
+
+  float dmrs_re[NR_SSB_NPILOTS];
+  float dmrs_im[NR_SSB_NPILOTS];
+  nr_ssb_generate_pbch_dmrs((uint16_t)Nid, i_bar_ssb, dmrs_re, dmrs_im);
+
+  float h_re[nb_ant][NR_SSB_GRID_SIZE];
+  float h_im[nb_ant][NR_SSB_GRID_SIZE];
+  float max_abs = 0.0f;
+
+  for (int aarx = 0; aarx < nb_ant; aarx++) {
+    float rp_re[NR_SSB_NPILOTS];
+    float rp_im[NR_SSB_NPILOTS];
+    int p_idx = 0;
+    for (int t = 0; t < 3; t++) {
+      const c16_t *rxF = rxdataF_pbch[t][aarx];
+      const int n_pil = (t == 1) ? 24 : 60;
+      for (int idx = 0; idx < n_pil; idx++, p_idx++) {
+        const int m = (t == 1 && idx >= 12) ? (idx + 36) : idx;
+        const int sc = ssb_start_subcarrier + 4 * m + v;
+        const float yr = (float)rxF[sc].r;
+        const float yi = (float)rxF[sc].i;
+        const float dr = dmrs_re[p_idx];
+        const float di = dmrs_im[p_idx];
+        rp_re[p_idx] = yr * dr + yi * di;
+        rp_im[p_idx] = yi * dr - yr * di;
+      }
+    }
+
+    int rc = nr_ssb_mixer_estimate_from_pilots(model, &tls_mixer_ws, rp_re, rp_im, (uint16_t)Nid, h_re[aarx], h_im[aarx]);
+    if (rc != 0) {
+      for (int t = 0; t < 3; t++) {
+        for (int a = 0; a < nb_ant; a++)
+          memset(dl_ch_estimates[t][a], 0, (size_t)symb_sz * sizeof(c16_t));
+      }
+      return -1;
+    }
+
+    for (int i = 0; i < NR_SSB_GRID_SIZE; i++) {
+      float ar = fabsf(h_re[aarx][i]);
+      float ai = fabsf(h_im[aarx][i]);
+      if (ar > max_abs)
+        max_abs = ar;
+      if (ai > max_abs)
+        max_abs = ai;
+    }
+  }
+
+  /* Match nr_pbch_channel_estimation_ssb_ce_oai overflow guard across all RX antennas. */
+  const float out_scale = (max_abs > 32767.0f) ? (32767.0f / max_abs) : 1.0f;
+  for (int t = 0; t < 3; t++) {
+    for (int aarx = 0; aarx < nb_ant; aarx++) {
+      c16_t *dl_ch = dl_ch_estimates[t][aarx];
+      const int base = t * NR_SSB_NSC;
+      for (int k = 0; k < NR_SSB_NSC; k++) {
+        float rr = roundf(h_re[aarx][base + k] * out_scale);
+        float ri = roundf(h_im[aarx][base + k] * out_scale);
+        if (rr > 32767.0f)
+          rr = 32767.0f;
+        else if (rr < -32768.0f)
+          rr = -32768.0f;
+        if (ri > 32767.0f)
+          ri = 32767.0f;
+        else if (ri < -32768.0f)
+          ri = -32768.0f;
+        dl_ch[k].r = (int16_t)rr;
+        dl_ch[k].i = (int16_t)ri;
+      }
+      if (symb_sz > NR_SSB_NSC)
+        memset(&dl_ch[NR_SSB_NSC], 0, (size_t)(symb_sz - NR_SSB_NSC) * sizeof(c16_t));
+    }
+  }
+  return 0;
+}
+
 static void extract_pbch_ls_pilots(const NR_DL_FRAME_PARMS *frame_parms,
                                    const c16_t rxdataF_pbch[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size],
                                    int aarx,
@@ -882,16 +1016,39 @@ static void extract_pbch_ls_pilots(const NR_DL_FRAME_PARMS *frame_parms,
   }
 }
 
-int nr_pbch_channel_estimation_yednn(const NR_DL_FRAME_PARMS *frame_parms,
-                                     c16_t dl_ch_estimates[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size],
-                                     uint ssb_index,
-                                     uint n_hf,
-                                     int ssb_start_subcarrier,
-                                     const c16_t rxdataF_pbch[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size],
-                                     uint Nid)
+int nr_pbch_channel_estimation_mode(nr_pbch_ce_mode_t mode,
+                                    const NR_DL_FRAME_PARMS *frame_parms,
+                                    c16_t dl_ch_estimates[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size],
+                                    const UE_nr_rxtx_proc_t *proc,
+                                    uint ssb_index,
+                                    uint n_hf,
+                                    int ssb_start_subcarrier,
+                                    const c16_t rxdataF_pbch[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size],
+                                    uint Nid)
 {
   const int symb_sz = frame_parms->ofdm_symbol_size;
   const int nb_ant = frame_parms->nb_antennas_rx;
+  if (mode == NR_PBCH_CE_FIR) {
+    for (int t = 0; t < 3; t++) {
+      for (int aarx = 0; aarx < nb_ant; aarx++) {
+        int rc = nr_pbch_channel_estimation(frame_parms,
+                                            NULL,
+                                            dl_ch_estimates[t][aarx],
+                                            proc,
+                                            t,
+                                            ssb_index,
+                                            n_hf,
+                                            ssb_start_subcarrier,
+                                            rxdataF_pbch[t][aarx],
+                                            false,
+                                            Nid);
+        if (rc != 0)
+          return rc;
+      }
+    }
+    return 0;
+  }
+
   if (ssb_start_subcarrier < 0 || ssb_start_subcarrier + DLCE_NSC > symb_sz) {
     for (int t = 0; t < 3; t++) {
       for (int aarx = 0; aarx < nb_ant; aarx++)
@@ -900,7 +1057,6 @@ int nr_pbch_channel_estimation_yednn(const NR_DL_FRAME_PARMS *frame_parms,
     return -1;
   }
 
-  const nr_pbch_ce_mode_t mode = nr_pbch_get_ce_mode();
   const nr_ssb_ce_ctx_t *ssb_ce_ctx = get_ssb_ce_ctx(mode);
   if (ssb_ce_ctx != NULL) {
     return nr_pbch_channel_estimation_ssb_ce_oai(ssb_ce_ctx,
@@ -911,6 +1067,17 @@ int nr_pbch_channel_estimation_yednn(const NR_DL_FRAME_PARMS *frame_parms,
                                                  ssb_start_subcarrier,
                                                  rxdataF_pbch,
                                                  Nid);
+  }
+  const nr_ssb_mixer_model_t *mixer_model = get_ssb_mixer_model(mode);
+  if (mixer_model != NULL) {
+    return nr_pbch_channel_estimation_ssb_mixer(mixer_model,
+                                                frame_parms,
+                                                dl_ch_estimates,
+                                                ssb_index,
+                                                n_hf,
+                                                ssb_start_subcarrier,
+                                                rxdataF_pbch,
+                                                Nid);
   }
 
   const uint *gold_seq = nr_gold_pbch(frame_parms->Lmax, Nid, n_hf, ssb_index);
@@ -971,6 +1138,25 @@ int nr_pbch_channel_estimation_yednn(const NR_DL_FRAME_PARMS *frame_parms,
   }
 
   return 0;
+}
+
+int nr_pbch_channel_estimation_yednn(const NR_DL_FRAME_PARMS *frame_parms,
+                                     c16_t dl_ch_estimates[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size],
+                                     uint ssb_index,
+                                     uint n_hf,
+                                     int ssb_start_subcarrier,
+                                     const c16_t rxdataF_pbch[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size],
+                                     uint Nid)
+{
+  return nr_pbch_channel_estimation_mode(nr_pbch_get_ce_mode(),
+                                         frame_parms,
+                                         dl_ch_estimates,
+                                         NULL,
+                                         ssb_index,
+                                         n_hf,
+                                         ssb_start_subcarrier,
+                                         rxdataF_pbch,
+                                         Nid);
 }
 
 void nr_pdcch_channel_estimation(const NR_DL_FRAME_PARMS *frame_parms,

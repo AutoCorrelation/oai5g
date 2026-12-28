@@ -62,6 +62,9 @@ typedef enum {
   NR_PBCH_CE_SP_SEPMIXER_V2_L1 = 2,
   NR_PBCH_CE_SP_SEPMIXER_V2_L2 = 3,
   NR_PBCH_CE_MLP_MIXER_L1 = 4,
+  NR_PBCH_CE_SPECTRAL_DELAY_12X3 = 5,
+  NR_PBCH_CE_PHASE_EQUIV_HYBRID = 6,
+  NR_PBCH_CE_NUM_MODES = 7,
 } nr_pbch_ce_mode_t;
 
 nr_pbch_ce_mode_t nr_pbch_get_ce_mode(void);
@@ -69,6 +72,16 @@ const char *nr_pbch_ce_mode_name(nr_pbch_ce_mode_t mode);
 void nr_pbch_set_ce_mode(nr_pbch_ce_mode_t mode);
 
 bool nr_pbch_use_yednn(void);
+
+int nr_pbch_channel_estimation_mode(nr_pbch_ce_mode_t mode,
+                                    const NR_DL_FRAME_PARMS *frame_parms,
+                                    c16_t dl_ch_estimates[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size],
+                                    const UE_nr_rxtx_proc_t *proc,
+                                    uint ssb_index,
+                                    uint n_hf,
+                                    int ssb_start_subcarrier,
+                                    const c16_t rxdataF_pbch[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size],
+                                    uint Nid);
 
 int nr_pbch_channel_estimation_yednn(const NR_DL_FRAME_PARMS *frame_parms,
                                      c16_t dl_ch_estimates[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size],

@@ -417,14 +417,16 @@ int main(int argc, char **argv)
     return 1;
   }
 
-  const nr_pbch_ce_mode_t modes[5] = {
+  const nr_pbch_ce_mode_t modes[] = {
       NR_PBCH_CE_FIR,
       NR_PBCH_CE_YEDNN,
       NR_PBCH_CE_SP_SEPMIXER_V2_L1,
       NR_PBCH_CE_SP_SEPMIXER_V2_L2,
       NR_PBCH_CE_MLP_MIXER_L1,
+      NR_PBCH_CE_SPECTRAL_DELAY_12X3,
+      NR_PBCH_CE_PHASE_EQUIV_HYBRID,
   };
-  const int n_modes = 5;
+  const int n_modes = (int)(sizeof(modes) / sizeof(modes[0]));
 
   const int chunk_len = 2 * fp->samples_per_frame;
   const int n_chunks = (total_samples >= chunk_len) ? (total_samples / chunk_len) : 1;
@@ -531,18 +533,20 @@ int main(int argc, char **argv)
     printf("\n[Stage 2] Paired Synced-PBCH AWGN Sweep on Real Commercial SSB (%d valid burst(s), %d trials/burst/SNR)\n",
            valid_bursts,
            n_trials);
-    printf("%-8s | %-12s | %-12s | %-12s | %-12s | %-12s\n",
+    printf("%-8s | %-12s | %-12s | %-12s | %-12s | %-12s | %-12s | %-12s\n",
            "SNR(dB)",
            "FIR",
            "YeDNN",
            "SP-v2-L1",
            "SP-v2-L2",
-           "MLP-Mixer");
-    printf("---------+--------------+--------------+--------------+--------------+-------------\n");
+           "MLP-Mixer",
+           "SpecDelay",
+           "PhaseHyb");
+    printf("---------+--------------+--------------+--------------+--------------+--------------+--------------+-------------\n");
 
     c16_t *noisy_win = malloc16((size_t)win_len * sizeof(c16_t));
     for (double snr = snr0; snr <= snr1 + 1e-6; snr += snr_step) {
-      int pass_cnt[5] = {0};
+      int pass_cnt[7] = {0};
       int total_cnt = valid_bursts * n_trials;
 
       for (int ch = 0; ch < max_bursts; ch++) {
@@ -575,7 +579,7 @@ int main(int argc, char **argv)
         }
       }
 
-      printf("%7.1f  | %5d/%-6d | %5d/%-6d | %5d/%-6d | %5d/%-6d | %5d/%-6d\n",
+      printf("%7.1f  | %5d/%-6d | %5d/%-6d | %5d/%-6d | %5d/%-6d | %5d/%-6d | %5d/%-6d | %5d/%-6d\n",
              snr,
              pass_cnt[0],
              total_cnt,
@@ -586,13 +590,19 @@ int main(int argc, char **argv)
              pass_cnt[3],
              total_cnt,
              pass_cnt[4],
+             total_cnt,
+             pass_cnt[5],
+             total_cnt,
+             pass_cnt[6],
              total_cnt);
-      printf("         | (%6.2f%%)    | (%6.2f%%)    | (%6.2f%%)    | (%6.2f%%)    | (%6.2f%%)\n",
+      printf("         | (%6.2f%%)    | (%6.2f%%)    | (%6.2f%%)    | (%6.2f%%)    | (%6.2f%%)    | (%6.2f%%)    | (%6.2f%%)\n",
              100.0 * pass_cnt[0] / total_cnt,
              100.0 * pass_cnt[1] / total_cnt,
              100.0 * pass_cnt[2] / total_cnt,
              100.0 * pass_cnt[3] / total_cnt,
-             100.0 * pass_cnt[4] / total_cnt);
+             100.0 * pass_cnt[4] / total_cnt,
+             100.0 * pass_cnt[5] / total_cnt,
+             100.0 * pass_cnt[6] / total_cnt);
       fflush(stdout);
     }
     free(noisy_win);
@@ -601,18 +611,20 @@ int main(int argc, char **argv)
       printf("\n[Stage 3] Paired Full Initial-Sync (PSS+SSS+PBCH) AWGN Sweep (%d valid burst(s), %d trials/burst/SNR)\n",
              valid_bursts,
              n_trials);
-      printf("%-8s | %-12s | %-12s | %-12s | %-12s | %-12s\n",
+      printf("%-8s | %-12s | %-12s | %-12s | %-12s | %-12s | %-12s | %-12s\n",
              "SNR(dB)",
              "FIR",
              "YeDNN",
              "SP-v2-L1",
              "SP-v2-L2",
-             "MLP-Mixer");
-      printf("---------+--------------+--------------+--------------+--------------+-------------\n");
+             "MLP-Mixer",
+             "SpecDelay",
+             "PhaseHyb");
+      printf("---------+--------------+--------------+--------------+--------------+--------------+--------------+-------------\n");
 
       c16_t *noisy_chunk = malloc16((size_t)effective_len * sizeof(c16_t));
       for (double snr = snr0; snr <= snr1 + 1e-6; snr += snr_step) {
-        int pass_cnt[5] = {0};
+        int pass_cnt[7] = {0};
         int total_cnt = valid_bursts * n_trials;
 
         for (int ch = 0; ch < max_bursts; ch++) {
@@ -642,7 +654,7 @@ int main(int argc, char **argv)
           }
         }
 
-        printf("%7.1f  | %5d/%-6d | %5d/%-6d | %5d/%-6d | %5d/%-6d | %5d/%-6d\n",
+        printf("%7.1f  | %5d/%-6d | %5d/%-6d | %5d/%-6d | %5d/%-6d | %5d/%-6d | %5d/%-6d | %5d/%-6d\n",
                snr,
                pass_cnt[0],
                total_cnt,
@@ -653,13 +665,19 @@ int main(int argc, char **argv)
                pass_cnt[3],
                total_cnt,
                pass_cnt[4],
+               total_cnt,
+               pass_cnt[5],
+               total_cnt,
+               pass_cnt[6],
                total_cnt);
-        printf("         | (%6.2f%%)    | (%6.2f%%)    | (%6.2f%%)    | (%6.2f%%)    | (%6.2f%%)\n",
+        printf("         | (%6.2f%%)    | (%6.2f%%)    | (%6.2f%%)    | (%6.2f%%)    | (%6.2f%%)    | (%6.2f%%)    | (%6.2f%%)\n",
                100.0 * pass_cnt[0] / total_cnt,
                100.0 * pass_cnt[1] / total_cnt,
                100.0 * pass_cnt[2] / total_cnt,
                100.0 * pass_cnt[3] / total_cnt,
-               100.0 * pass_cnt[4] / total_cnt);
+               100.0 * pass_cnt[4] / total_cnt,
+               100.0 * pass_cnt[5] / total_cnt,
+               100.0 * pass_cnt[6] / total_cnt);
         fflush(stdout);
       }
       free(noisy_chunk);

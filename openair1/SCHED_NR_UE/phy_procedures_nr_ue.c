@@ -26,6 +26,7 @@
 #include "PHY/NR_UE_TRANSPORT/nr_transport_ue.h"
 #include "PHY/NR_UE_TRANSPORT/nr_transport_proto_ue.h"
 #include "PHY/NR_UE_ESTIMATION/nr_estimation.h"
+#include "pbch_shadow_eval.h"
 #include "executables/softmodem-common.h"
 #include "executables/nr-uesoftmodem.h"
 #include "SCHED_NR_UE/pucch_uci_ue_nr.h"
@@ -1269,14 +1270,18 @@ static int pbch_process_yednn_slot(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *
     if (pbchSymbCnt == 3) {
       if (ssbIndex == fp->ssb_index) {
         const uint n_hf = (fp->Lmax == 4 && is_hf2) ? 1 : 0;
+        if (pbch_shadow_eval_enabled())
+          pbch_shadow_eval_submit(ue, proc, ssbIndex & 7, n_hf, rxdataF_pbch);
         const uint64_t ce_t0 = stats_on ? pbch_now_ns() : 0;
-        nr_pbch_channel_estimation_yednn(fp,
-                                         dl_ch_estimates_pbch,
-                                         ssbIndex & 7,
-                                         n_hf,
-                                         fp->ssb_start_subcarrier,
-                                         rxdataF_pbch,
-                                         fp->Nid_cell);
+        nr_pbch_channel_estimation_mode(nr_pbch_get_ce_mode(),
+                                        fp,
+                                        dl_ch_estimates_pbch,
+                                        proc,
+                                        ssbIndex & 7,
+                                        n_hf,
+                                        fp->ssb_start_subcarrier,
+                                        rxdataF_pbch,
+                                        fp->Nid_cell);
         const uint64_t ce_ns = stats_on ? (pbch_now_ns() - ce_t0) : 0;
         for (int aarx = 0; aarx < nb_ant; aarx++)
           freq2time(symb_sz, (int16_t *)&dl_ch_estimates_pbch[2][aarx], (int16_t *)pbch_ch_est_time[aarx]);
@@ -1349,7 +1354,7 @@ int pbch_processing(PHY_VARS_NR_UE *ue, const UE_nr_rxtx_proc_t *proc, nr_phy_da
   LOG_D(PHY," ****** start RX-Chain for Frame.Slot %d.%d ******  \n",
         frame_rx%1024, nr_slot_rx);
 
-  if (nr_pbch_use_yednn()) {
+  if (nr_pbch_use_yednn() || pbch_shadow_eval_enabled()) {
     sampleShift = pbch_process_yednn_slot(ue, proc);
   } else {
     int pbchSymbCnt = 0;

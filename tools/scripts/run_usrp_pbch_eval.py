@@ -310,7 +310,8 @@ def main():
     parser.add_argument("--pbch-ch-est", type=int, default=0, choices=[0, 1],
                         help="PBCH channel estimation algorithm: 0=legacy FIR, 1=LMMSE (default: 0)")
     parser.add_argument("--ce-mode", type=str, default=None,
-                        choices=["fir", "yednn", "sp_l1", "sp_l2", "mlp_mixer"],
+                        choices=["fir", "yednn", "sp_l1", "sp_l2", "mlp_mixer",
+                                 "spectral_delay_12x3", "phase_equiv_hybrid"],
                         help="OAI_PBCH_CE_MODE selector for AI/FIR PBCH channel estimation")
     parser.add_argument("--build-dir", type=str, default="build",
                         help="Build directory containing nr-uesoftmodem (default: build)")
