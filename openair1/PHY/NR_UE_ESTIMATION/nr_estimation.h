@@ -64,7 +64,8 @@ typedef enum {
   NR_PBCH_CE_MLP_MIXER_L1 = 4,
   NR_PBCH_CE_SPECTRAL_DELAY_12X3 = 5,
   NR_PBCH_CE_PHASE_EQUIV_HYBRID = 6,
-  NR_PBCH_CE_NUM_MODES = 7,
+  NR_PBCH_CE_U1_WIENER_DC = 7,
+  NR_PBCH_CE_NUM_MODES = 8,
 } nr_pbch_ce_mode_t;
 
 nr_pbch_ce_mode_t nr_pbch_get_ce_mode(void);

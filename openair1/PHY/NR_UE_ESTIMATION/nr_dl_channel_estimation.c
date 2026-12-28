@@ -13,6 +13,7 @@
 #include <string.h>
 #include "dlce_yednn.h"
 #include "nr_ssb_ce_oai.h"
+#include "nr_ssb_delay_ce.h"
 #include "nr_ssb_mixer.h"
 #include "nr_estimation.h"
 #include "PHY/NR_REFSIG/nr_refsig.h"
@@ -720,6 +721,8 @@ const char *nr_pbch_ce_mode_name(nr_pbch_ce_mode_t mode)
       return "SpectralDelay-12x3";
     case NR_PBCH_CE_PHASE_EQUIV_HYBRID:
       return "PhaseEquiv-Hybrid";
+    case NR_PBCH_CE_U1_WIENER_DC:
+      return "U1WienerDC";
     case NR_PBCH_CE_FIR:
     default:
       return "FIR";
@@ -754,6 +757,10 @@ nr_pbch_ce_mode_t nr_pbch_get_ce_mode(void)
       else if (ascii_ieq(mode_env, "phase_equiv") || ascii_ieq(mode_env, "phase_equiv_hybrid") || ascii_ieq(mode_env, "hybrid")
                || strcmp(mode_env, "6") == 0)
         v = NR_PBCH_CE_PHASE_EQUIV_HYBRID;
+      else if (ascii_ieq(mode_env, "u1_wiener_dc") || ascii_ieq(mode_env, "u1_wiener_dc_oai_lite")
+               || ascii_ieq(mode_env, "wiener_dc") || ascii_ieq(mode_env, "u1wdc") || ascii_ieq(mode_env, "delay_ce")
+               || strcmp(mode_env, "7") == 0)
+        v = NR_PBCH_CE_U1_WIENER_DC;
       else
         v = NR_PBCH_CE_FIR;
     } else {
@@ -984,6 +991,117 @@ static int nr_pbch_channel_estimation_ssb_mixer(
   return 0;
 }
 
+extern const float *nr_ssb_delay_ce_u1_wiener_dc_weights(const nr_ssb_delay_ce_bin_header_t **hdr, size_t *num_floats);
+
+static nr_ssb_delay_ce_model_t g_ssb_delay_ce_model;
+static pthread_once_t g_ssb_delay_ce_once = PTHREAD_ONCE_INIT;
+static int g_ssb_delay_ce_init_rc = -1;
+
+static void init_ssb_delay_ce_model(void)
+{
+  const nr_ssb_delay_ce_bin_header_t *hdr = NULL;
+  size_t n_floats = 0;
+  const float *w = nr_ssb_delay_ce_u1_wiener_dc_weights(&hdr, &n_floats);
+  g_ssb_delay_ce_init_rc = nr_ssb_delay_ce_init_from_buffer(&g_ssb_delay_ce_model, hdr, w, n_floats);
+}
+
+static const nr_ssb_delay_ce_model_t *get_ssb_delay_ce_model(nr_pbch_ce_mode_t mode)
+{
+  if (mode != NR_PBCH_CE_U1_WIENER_DC)
+    return NULL;
+  pthread_once(&g_ssb_delay_ce_once, init_ssb_delay_ce_model);
+  return (g_ssb_delay_ce_init_rc == 0) ? &g_ssb_delay_ce_model : NULL;
+}
+
+static int nr_pbch_channel_estimation_ssb_delay_ce(
+    const nr_ssb_delay_ce_model_t *model,
+    const NR_DL_FRAME_PARMS *frame_parms,
+    c16_t dl_ch_estimates[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size],
+    uint ssb_index,
+    uint n_hf,
+    int ssb_start_subcarrier,
+    const c16_t rxdataF_pbch[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size],
+    uint Nid)
+{
+  static _Thread_local nr_ssb_delay_ce_workspace_t tls_dce_ws;
+  const int symb_sz = frame_parms->ofdm_symbol_size;
+  const int nb_ant = frame_parms->nb_antennas_rx;
+  const uint8_t i_bar_ssb = (uint8_t)((frame_parms->Lmax == 4) ? ((ssb_index & 3U) + 4U * (n_hf & 1U)) : (ssb_index & 7U));
+  const int v = (int)(Nid % 4U);
+
+  float dmrs_re[NR_SSB_DCE_NPILOTS];
+  float dmrs_im[NR_SSB_DCE_NPILOTS];
+  nr_ssb_dce_generate_pbch_dmrs((uint16_t)Nid, i_bar_ssb, dmrs_re, dmrs_im);
+
+  float h_re[nb_ant][NR_SSB_DCE_GRID_SIZE];
+  float h_im[nb_ant][NR_SSB_DCE_GRID_SIZE];
+  float max_abs = 0.0f;
+
+  for (int aarx = 0; aarx < nb_ant; aarx++) {
+    float rp_re[NR_SSB_DCE_NPILOTS];
+    float rp_im[NR_SSB_DCE_NPILOTS];
+    int p_idx = 0;
+    for (int t = 0; t < 3; t++) {
+      const c16_t *rxF = rxdataF_pbch[t][aarx];
+      const int n_pil = (t == 1) ? 24 : 60;
+      for (int idx = 0; idx < n_pil; idx++, p_idx++) {
+        const int m = (t == 1 && idx >= 12) ? (idx + 36) : idx;
+        const int sc = ssb_start_subcarrier + 4 * m + v;
+        const float yr = (float)rxF[sc].r;
+        const float yi = (float)rxF[sc].i;
+        const float dr = dmrs_re[p_idx];
+        const float di = dmrs_im[p_idx];
+        rp_re[p_idx] = yr * dr + yi * di;
+        rp_im[p_idx] = yi * dr - yr * di;
+      }
+    }
+
+    int rc = nr_ssb_delay_ce_estimate_from_pilots(model, &tls_dce_ws, rp_re, rp_im, (uint16_t)Nid, h_re[aarx], h_im[aarx]);
+    if (rc != 0) {
+      for (int t = 0; t < 3; t++) {
+        for (int a = 0; a < nb_ant; a++)
+          memset(dl_ch_estimates[t][a], 0, (size_t)symb_sz * sizeof(c16_t));
+      }
+      return -1;
+    }
+
+    for (int i = 0; i < NR_SSB_DCE_GRID_SIZE; i++) {
+      float ar = fabsf(h_re[aarx][i]);
+      float ai = fabsf(h_im[aarx][i]);
+      if (ar > max_abs)
+        max_abs = ar;
+      if (ai > max_abs)
+        max_abs = ai;
+    }
+  }
+
+  /* Match nr_pbch_channel_estimation_ssb_ce_oai overflow guard across all RX antennas. */
+  const float out_scale = (max_abs > 32767.0f) ? (32767.0f / max_abs) : 1.0f;
+  for (int t = 0; t < 3; t++) {
+    for (int aarx = 0; aarx < nb_ant; aarx++) {
+      c16_t *dl_ch = dl_ch_estimates[t][aarx];
+      const int base = t * NR_SSB_DCE_NSC;
+      for (int k = 0; k < NR_SSB_DCE_NSC; k++) {
+        float rr = roundf(h_re[aarx][base + k] * out_scale);
+        float ri = roundf(h_im[aarx][base + k] * out_scale);
+        if (rr > 32767.0f)
+          rr = 32767.0f;
+        else if (rr < -32768.0f)
+          rr = -32768.0f;
+        if (ri > 32767.0f)
+          ri = 32767.0f;
+        else if (ri < -32768.0f)
+          ri = -32768.0f;
+        dl_ch[k].r = (int16_t)rr;
+        dl_ch[k].i = (int16_t)ri;
+      }
+      if (symb_sz > NR_SSB_DCE_NSC)
+        memset(&dl_ch[NR_SSB_DCE_NSC], 0, (size_t)(symb_sz - NR_SSB_DCE_NSC) * sizeof(c16_t));
+    }
+  }
+  return 0;
+}
+
 static void extract_pbch_ls_pilots(const NR_DL_FRAME_PARMS *frame_parms,
                                    const c16_t rxdataF_pbch[3][frame_parms->nb_antennas_rx][frame_parms->ofdm_symbol_size],
                                    int aarx,
@@ -1078,6 +1196,17 @@ int nr_pbch_channel_estimation_mode(nr_pbch_ce_mode_t mode,
                                                 ssb_start_subcarrier,
                                                 rxdataF_pbch,
                                                 Nid);
+  }
+  const nr_ssb_delay_ce_model_t *dce_model = get_ssb_delay_ce_model(mode);
+  if (dce_model != NULL) {
+    return nr_pbch_channel_estimation_ssb_delay_ce(dce_model,
+                                                   frame_parms,
+                                                   dl_ch_estimates,
+                                                   ssb_index,
+                                                   n_hf,
+                                                   ssb_start_subcarrier,
+                                                   rxdataF_pbch,
+                                                   Nid);
   }
 
   const uint *gold_seq = nr_gold_pbch(frame_parms->Lmax, Nid, n_hf, ssb_index);

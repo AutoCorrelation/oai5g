@@ -1,0 +1,14 @@
+timestamp=2026-12-28T18:54:30+09:00
+git_rev=6798471b1d
+profile=stress
+gains=46 44 42 40 36 32 28
+duration_sec=30
+tracker=u1_wiener_dc
+freq_hz=3450000000
+prb=51
+mu=1
+band=78
+ssb_sc=210
+floor_db=11.5
+usrp_args=type=b200
+cpu_governor=powersave
