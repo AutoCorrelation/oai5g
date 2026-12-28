@@ -16,13 +16,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__AVX2__) && defined(__FMA__)
-#include <immintrin.h>
-#define NR_SSB_MIXER_USE_AVX2 1
-#else
-#define NR_SSB_MIXER_USE_AVX2 0
-#endif
-
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -397,485 +390,8 @@ void nr_ssb_ls2d_interpolate(
 }
 
 /* =========================================================================
- * Neural Network Primitives (exact float32 match with PyTorch; AVX2+FMA path)
+ * Neural Network Primitives (exact float32 match with PyTorch)
  * ========================================================================= */
-
-#if NR_SSB_MIXER_USE_AVX2
-
-static inline float hsum256_ps(__m256 v) {
-    __m128 lo = _mm256_castps256_ps128(v);
-    __m128 hi = _mm256_extractf128_ps(v, 1);
-    __m128 sum = _mm_add_ps(lo, hi);
-    __m128 shuf = _mm_movehdup_ps(sum);
-    sum = _mm_add_ps(sum, shuf);
-    shuf = _mm_movehl_ps(shuf, sum);
-    sum = _mm_add_ss(sum, shuf);
-    return _mm_cvtss_f32(sum);
-}
-
-static inline __m256 lrelu_ps(__m256 x, __m256 vslope) {
-    __m256 neg = _mm256_mul_ps(x, vslope);
-    __m256 mask = _mm256_cmp_ps(x, _mm256_setzero_ps(), _CMP_GE_OQ);
-    return _mm256_blendv_ps(neg, x, mask);
-}
-
-static void layernorm_tokens(
-    const float *x,
-    float *y,
-    const float *gamma,
-    const float *beta,
-    int n_tokens,
-    int d_model
-) {
-    const float inv_d = 1.0f / (float)d_model;
-    for (int s = 0; s < n_tokens; ++s) {
-        const float *xs = x + s * d_model;
-        float *ys = y + s * d_model;
-        __m256 vsum = _mm256_setzero_ps();
-        int c = 0;
-        for (; c + 8 <= d_model; c += 8) {
-            vsum = _mm256_add_ps(vsum, _mm256_loadu_ps(xs + c));
-        }
-        float mean = hsum256_ps(vsum);
-        for (; c < d_model; ++c) {
-            mean += xs[c];
-        }
-        mean *= inv_d;
-
-        const __m256 vmean = _mm256_set1_ps(mean);
-        __m256 vvar = _mm256_setzero_ps();
-        c = 0;
-        for (; c + 8 <= d_model; c += 8) {
-            __m256 d = _mm256_sub_ps(_mm256_loadu_ps(xs + c), vmean);
-            vvar = _mm256_fmadd_ps(d, d, vvar);
-        }
-        float var = hsum256_ps(vvar);
-        for (; c < d_model; ++c) {
-            float d = xs[c] - mean;
-            var += d * d;
-        }
-        var *= inv_d;
-
-        const float inv_std = 1.0f / sqrtf(var + NR_SSB_MIXER_LN_EPS);
-        const __m256 vinv = _mm256_set1_ps(inv_std);
-        c = 0;
-        for (; c + 8 <= d_model; c += 8) {
-            __m256 norm = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(xs + c), vmean), vinv);
-            __m256 out = _mm256_fmadd_ps(norm, _mm256_loadu_ps(gamma + c), _mm256_loadu_ps(beta + c));
-            _mm256_storeu_ps(ys + c, out);
-        }
-        for (; c < d_model; ++c) {
-            ys[c] = (xs[c] - mean) * inv_std * gamma[c] + beta[c];
-        }
-    }
-}
-
-/* Stream each weight row once across up to 10 tokens held in L1d cache. */
-static void linear_batch_avx2(
-    const float *x,
-    float *y,
-    const float *w,
-    const float *b,
-    int n_batch,
-    int in_f,
-    int out_f,
-    int add_to_y,
-    int apply_lrelu,
-    float lrelu_slope
-) {
-    int n0 = 0;
-    for (; n0 + 10 <= n_batch; n0 += 10) {
-        const float *x0 = x + (n0 + 0) * in_f;
-        const float *x1 = x + (n0 + 1) * in_f;
-        const float *x2 = x + (n0 + 2) * in_f;
-        const float *x3 = x + (n0 + 3) * in_f;
-        const float *x4 = x + (n0 + 4) * in_f;
-        const float *x5 = x + (n0 + 5) * in_f;
-        const float *x6 = x + (n0 + 6) * in_f;
-        const float *x7 = x + (n0 + 7) * in_f;
-        const float *x8 = x + (n0 + 8) * in_f;
-        const float *x9 = x + (n0 + 9) * in_f;
-
-        for (int o = 0; o < out_f; ++o) {
-            const float *wo = w + (size_t)o * (size_t)in_f;
-            __m256 a0 = _mm256_setzero_ps();
-            __m256 a1 = _mm256_setzero_ps();
-            __m256 a2 = _mm256_setzero_ps();
-            __m256 a3 = _mm256_setzero_ps();
-            __m256 a4 = _mm256_setzero_ps();
-            __m256 a5 = _mm256_setzero_ps();
-            __m256 a6 = _mm256_setzero_ps();
-            __m256 a7 = _mm256_setzero_ps();
-            __m256 a8 = _mm256_setzero_ps();
-            __m256 a9 = _mm256_setzero_ps();
-
-            int i = 0;
-            for (; i + 8 <= in_f; i += 8) {
-                __m256 wv = _mm256_loadu_ps(wo + i);
-                a0 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x0 + i), a0);
-                a1 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x1 + i), a1);
-                a2 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x2 + i), a2);
-                a3 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x3 + i), a3);
-                a4 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x4 + i), a4);
-                a5 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x5 + i), a5);
-                a6 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x6 + i), a6);
-                a7 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x7 + i), a7);
-                a8 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x8 + i), a8);
-                a9 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x9 + i), a9);
-            }
-
-            float v[10];
-            v[0] = hsum256_ps(a0) + b[o];
-            v[1] = hsum256_ps(a1) + b[o];
-            v[2] = hsum256_ps(a2) + b[o];
-            v[3] = hsum256_ps(a3) + b[o];
-            v[4] = hsum256_ps(a4) + b[o];
-            v[5] = hsum256_ps(a5) + b[o];
-            v[6] = hsum256_ps(a6) + b[o];
-            v[7] = hsum256_ps(a7) + b[o];
-            v[8] = hsum256_ps(a8) + b[o];
-            v[9] = hsum256_ps(a9) + b[o];
-
-            for (; i < in_f; ++i) {
-                float wi = wo[i];
-                v[0] += wi * x0[i]; v[1] += wi * x1[i];
-                v[2] += wi * x2[i]; v[3] += wi * x3[i];
-                v[4] += wi * x4[i]; v[5] += wi * x5[i];
-                v[6] += wi * x6[i]; v[7] += wi * x7[i];
-                v[8] += wi * x8[i]; v[9] += wi * x9[i];
-            }
-
-            for (int t = 0; t < 10; ++t) {
-                float val = apply_lrelu ? lrelu_f(v[t], lrelu_slope) : v[t];
-                if (add_to_y) {
-                    y[(n0 + t) * out_f + o] += val;
-                } else {
-                    y[(n0 + t) * out_f + o] = val;
-                }
-            }
-        }
-    }
-
-    for (; n0 < n_batch; ++n0) {
-        const float *xn = x + n0 * in_f;
-        float *yn = y + n0 * out_f;
-        for (int o = 0; o < out_f; ++o) {
-            const float *wo = w + (size_t)o * (size_t)in_f;
-            __m256 acc = _mm256_setzero_ps();
-            int i = 0;
-            for (; i + 8 <= in_f; i += 8) {
-                acc = _mm256_fmadd_ps(_mm256_loadu_ps(wo + i), _mm256_loadu_ps(xn + i), acc);
-            }
-            float val = hsum256_ps(acc) + b[o];
-            for (; i < in_f; ++i) {
-                val += wo[i] * xn[i];
-            }
-            if (apply_lrelu) {
-                val = lrelu_f(val, lrelu_slope);
-            }
-            if (add_to_y) {
-                yn[o] += val;
-            } else {
-                yn[o] = val;
-            }
-        }
-    }
-}
-
-static inline void linear_vec(
-    const float *x,
-    float *y,
-    const float *w,
-    const float *b,
-    int in_f,
-    int out_f
-) {
-    linear_batch_avx2(x, y, w, b, 1, in_f, out_f, 0, 0, 0.0f);
-}
-
-static void deinterleave_tokens_20x64(
-    const float *tok,
-    float x_re[NR_SSB_NRB][NR_SSB_MIXER_D_HALF],
-    float x_im[NR_SSB_NRB][NR_SSB_MIXER_D_HALF]
-) {
-    for (int n = 0; n < NR_SSB_NRB; ++n) {
-        const float *src = tok + n * NR_SSB_MIXER_D_MODEL;
-        float *re = x_re[n];
-        float *im = x_im[n];
-        for (int h = 0; h < NR_SSB_MIXER_D_HALF; ++h) {
-            re[h] = src[2 * h];
-            im[h] = src[2 * h + 1];
-        }
-    }
-}
-
-static void apply_channel_mlp_residual(
-    float *tok,
-    float *tok_ln,
-    float *ch_hid,
-    const float *ln2_w,
-    const float *ln2_b,
-    const float *fc1_w,
-    const float *fc1_b,
-    const float *fc2_w,
-    const float *fc2_b,
-    float lrelu_slope
-) {
-    (void)ch_hid;
-    float hid_batch[10 * NR_SSB_MIXER_D_CH_MIX];
-    layernorm_tokens(tok, tok_ln, ln2_w, ln2_b, NR_SSB_NRB, NR_SSB_MIXER_D_MODEL);
-    for (int s0 = 0; s0 < NR_SSB_NRB; s0 += 10) {
-        linear_batch_avx2(
-            tok_ln + s0 * NR_SSB_MIXER_D_MODEL, hid_batch,
-            fc1_w, fc1_b, 10, NR_SSB_MIXER_D_MODEL, NR_SSB_MIXER_D_CH_MIX,
-            0, 1, lrelu_slope
-        );
-        linear_batch_avx2(
-            hid_batch, tok + s0 * NR_SSB_MIXER_D_MODEL,
-            fc2_w, fc2_b, 10, NR_SSB_MIXER_D_CH_MIX, NR_SSB_MIXER_D_MODEL,
-            1, 0, 0.0f
-        );
-    }
-}
-
-/* Fast AVX2 conv2d for spectral stem: Conv2d(2->128, k=(12,3), s=(12,3), p=0) on (2,240,3) -> tok[20][128]. */
-static void stem_spectral_avx2(
-    const float *grid_in,
-    const float *w,
-    const float *b,
-    const float *pos_emb,
-    float *tok_out
-) {
-    /* Gather each RB's contiguous [2][12][3] = 72-float patch once. */
-    float col[NR_SSB_NRB * 72];
-    for (int rb = 0; rb < NR_SSB_NRB; ++rb) {
-        float *dst = col + rb * 72;
-        const int h0 = rb * 12;
-        memcpy(dst + 0,  grid_in + (0 * 240 + h0) * 3, 36 * sizeof(float));
-        memcpy(dst + 36, grid_in + (1 * 240 + h0) * 3, 36 * sizeof(float));
-    }
-    linear_batch_avx2(col, tok_out, w, b, NR_SSB_NRB, 72, NR_SSB_MIXER_D_MODEL, 0, 0, 0.0f);
-    for (int i = 0; i < NR_SSB_NRB * NR_SSB_MIXER_D_MODEL; i += 8) {
-        _mm256_storeu_ps(tok_out + i, _mm256_add_ps(_mm256_loadu_ps(tok_out + i), _mm256_loadu_ps(pos_emb + i)));
-    }
-}
-
-/* Fast AVX2 conv2d for hybrid stem0: Conv2d(2->32, k=(5,3), s=1, p=(2,1)) + LReLU. */
-static void stem_hybrid_conv0_avx2(
-    const float *grid_in,
-    float *stem_mid,
-    const float *w,
-    const float *b,
-    float lrelu_slope
-) {
-    /* Zero-padded [2][244][5] removes all boundary branches inside inner loop. */
-    float in_pad[2][244][5];
-    memset(in_pad, 0, sizeof(in_pad));
-    for (int ic = 0; ic < 2; ++ic) {
-        for (int h = 0; h < 240; ++h) {
-            const float *src = grid_in + (ic * 240 + h) * 3;
-            in_pad[ic][h + 2][1] = src[0];
-            in_pad[ic][h + 2][2] = src[1];
-            in_pad[ic][h + 2][3] = src[2];
-        }
-    }
-
-    float w_pad[NR_SSB_MIXER_STEM_CH][32];
-    memset(w_pad, 0, sizeof(w_pad));
-    for (int oc = 0; oc < NR_SSB_MIXER_STEM_CH; ++oc) {
-        memcpy(w_pad[oc], w + oc * 30, 30 * sizeof(float));
-    }
-
-    const __m256 vslope = _mm256_set1_ps(lrelu_slope);
-    for (int oh = 0; oh < 240; ++oh) {
-        for (int ow = 0; ow < 3; ++ow) {
-            float patch[32];
-            int idx = 0;
-            for (int ic = 0; ic < 2; ++ic) {
-                for (int kh = 0; kh < 5; ++kh) {
-                    const float *row = &in_pad[ic][oh + kh][ow];
-                    patch[idx++] = row[0];
-                    patch[idx++] = row[1];
-                    patch[idx++] = row[2];
-                }
-            }
-            patch[30] = 0.0f;
-            patch[31] = 0.0f;
-            const __m256 p0 = _mm256_loadu_ps(patch + 0);
-            const __m256 p1 = _mm256_loadu_ps(patch + 8);
-            const __m256 p2 = _mm256_loadu_ps(patch + 16);
-            const __m256 p3 = _mm256_loadu_ps(patch + 24);
-            const int out_pos = oh * 3 + ow;
-
-            for (int oc = 0; oc < NR_SSB_MIXER_STEM_CH; ++oc) {
-                const float *wo = w_pad[oc];
-                __m256 acc = _mm256_mul_ps(p0, _mm256_loadu_ps(wo + 0));
-                acc = _mm256_fmadd_ps(p1, _mm256_loadu_ps(wo + 8), acc);
-                acc = _mm256_fmadd_ps(p2, _mm256_loadu_ps(wo + 16), acc);
-                acc = _mm256_fmadd_ps(p3, _mm256_loadu_ps(wo + 24), acc);
-                float val = hsum256_ps(acc) + b[oc];
-                __m256 vv = lrelu_ps(_mm256_set1_ps(val), vslope);
-                stem_mid[oc * NR_SSB_GRID_SIZE + out_pos] = _mm256_cvtss_f32(vv);
-            }
-        }
-    }
-}
-
-/* Fast AVX2 im2col+GEMM for hybrid stem1: Conv2d(32->128, k=(16,3), s=(12,3), p=(2,0)). */
-static void stem_hybrid_conv1_avx2(
-    const float *stem_mid,
-    const float *w,
-    const float *b,
-    const float *pos_emb,
-    float *tok_out
-) {
-    const int k_dim = NR_SSB_MIXER_STEM_CH * 16 * 3; /* 1536 */
-    /* Process 10 RBs at a time to bound stack scratch to 60 KB. */
-    float col[10 * NR_SSB_MIXER_STEM_CH * 16 * 3];
-
-    for (int rb0 = 0; rb0 < NR_SSB_NRB; rb0 += 10) {
-        for (int t = 0; t < 10; ++t) {
-            const int rb = rb0 + t;
-            const int ih0 = rb * 12 - 2;
-            float *dst = col + t * k_dim;
-            for (int ic = 0; ic < NR_SSB_MIXER_STEM_CH; ++ic) {
-                const float *src_ic = stem_mid + ic * NR_SSB_GRID_SIZE;
-                float *dst_ic = dst + ic * 48;
-                if (ih0 >= 0 && ih0 + 16 <= 240) {
-                    memcpy(dst_ic, src_ic + ih0 * 3, 48 * sizeof(float));
-                } else {
-                    for (int kh = 0; kh < 16; ++kh) {
-                        const int ih = ih0 + kh;
-                        if ((unsigned)ih < 240u) {
-                            dst_ic[kh * 3 + 0] = src_ic[ih * 3 + 0];
-                            dst_ic[kh * 3 + 1] = src_ic[ih * 3 + 1];
-                            dst_ic[kh * 3 + 2] = src_ic[ih * 3 + 2];
-                        } else {
-                            dst_ic[kh * 3 + 0] = 0.0f;
-                            dst_ic[kh * 3 + 1] = 0.0f;
-                            dst_ic[kh * 3 + 2] = 0.0f;
-                        }
-                    }
-                }
-            }
-        }
-        linear_batch_avx2(
-            col, tok_out + rb0 * NR_SSB_MIXER_D_MODEL,
-            w, b, 10, k_dim, NR_SSB_MIXER_D_MODEL, 0, 0, 0.0f
-        );
-    }
-
-    for (int i = 0; i < NR_SSB_NRB * NR_SSB_MIXER_D_MODEL; i += 8) {
-        _mm256_storeu_ps(tok_out + i, _mm256_add_ps(_mm256_loadu_ps(tok_out + i), _mm256_loadu_ps(pos_emb + i)));
-    }
-}
-
-/* Fast AVX2 hybrid refinement head: head_proj + ref_conv0 (16->16, 5x3) + ref_conv1 (16->2, 3x3). */
-static void head_hybrid_ref_avx2(
-    const float *tok_ln,
-    const float *head_w,
-    const float *head_b,
-    const float *ref0_w,
-    const float *ref0_b,
-    const float *ref1_w,
-    const float *ref1_b,
-    float lrelu_slope,
-    float *grid_delta
-) {
-    /* 1. Project [20][128] -> [20][576] directly into padded HWC [244][5][16]. */
-    float in_hwc[244][5][16];
-    memset(in_hwc, 0, sizeof(in_hwc));
-    float y_batch[10 * 16 * 36];
-
-    for (int rb0 = 0; rb0 < NR_SSB_NRB; rb0 += 10) {
-        linear_batch_avx2(
-            tok_ln + rb0 * NR_SSB_MIXER_D_MODEL, y_batch,
-            head_w, head_b, 10, NR_SSB_MIXER_D_MODEL, 16 * 36, 0, 0, 0.0f
-        );
-        for (int t = 0; t < 10; ++t) {
-            const float *yt = y_batch + t * (16 * 36);
-            const int k_base = (rb0 + t) * 12;
-            for (int c = 0; c < 16; ++c) {
-                for (int dk = 0; dk < 12; ++dk) {
-                    const int k = k_base + dk + 2;
-                    in_hwc[k][1][c] = yt[(c * 12 + dk) * 3 + 0];
-                    in_hwc[k][2][c] = yt[(c * 12 + dk) * 3 + 1];
-                    in_hwc[k][3][c] = yt[(c * 12 + dk) * 3 + 2];
-                }
-            }
-        }
-    }
-
-    /* Pack ref0_w [16][16][5][3] -> [16][5][3][16] for contiguous 2x8-wide FMA. */
-    float w0_hwc[16][5][3][16];
-    for (int oc = 0; oc < 16; ++oc) {
-        for (int ic = 0; ic < 16; ++ic) {
-            for (int kh = 0; kh < 5; ++kh) {
-                for (int kw = 0; kw < 3; ++kw) {
-                    w0_hwc[oc][kh][kw][ic] = ref0_w[((oc * 16 + ic) * 5 + kh) * 3 + kw];
-                }
-            }
-        }
-    }
-
-    /* 2. ref_conv0 (16->16, 5x3, p=2,1) + LReLU into padded HWC [242][5][16]. */
-    float mid_hwc[242][5][16];
-    memset(mid_hwc, 0, sizeof(mid_hwc));
-    const __m256 vslope = _mm256_set1_ps(lrelu_slope);
-    for (int oh = 0; oh < 240; ++oh) {
-        for (int ow = 0; ow < 3; ++ow) {
-            float *out_pix = mid_hwc[oh + 1][ow + 1];
-            for (int oc = 0; oc < 16; ++oc) {
-                __m256 acc0 = _mm256_setzero_ps();
-                __m256 acc1 = _mm256_setzero_ps();
-                for (int kh = 0; kh < 5; ++kh) {
-                    for (int kw = 0; kw < 3; ++kw) {
-                        const float *xp = in_hwc[oh + kh][ow + kw];
-                        const float *wp = w0_hwc[oc][kh][kw];
-                        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(xp + 0), _mm256_loadu_ps(wp + 0), acc0);
-                        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(xp + 8), _mm256_loadu_ps(wp + 8), acc1);
-                    }
-                }
-                float val = hsum256_ps(_mm256_add_ps(acc0, acc1)) + ref0_b[oc];
-                out_pix[oc] = _mm256_cvtss_f32(lrelu_ps(_mm256_set1_ps(val), vslope));
-            }
-        }
-    }
-
-    /* Pack ref1_w [2][16][3][3] -> [2][3][3][16]. */
-    float w1_hwc[2][3][3][16];
-    for (int oc = 0; oc < 2; ++oc) {
-        for (int ic = 0; ic < 16; ++ic) {
-            for (int kh = 0; kh < 3; ++kh) {
-                for (int kw = 0; kw < 3; ++kw) {
-                    w1_hwc[oc][kh][kw][ic] = ref1_w[((oc * 16 + ic) * 3 + kh) * 3 + kw];
-                }
-            }
-        }
-    }
-
-    /* 3. ref_conv1 (16->2, 3x3, p=1,1) -> grid_delta [2][240][3]. */
-    for (int oh = 0; oh < 240; ++oh) {
-        for (int ow = 0; ow < 3; ++ow) {
-            const int out_pos = oh * 3 + ow;
-            for (int oc = 0; oc < 2; ++oc) {
-                __m256 acc0 = _mm256_setzero_ps();
-                __m256 acc1 = _mm256_setzero_ps();
-                for (int kh = 0; kh < 3; ++kh) {
-                    for (int kw = 0; kw < 3; ++kw) {
-                        const float *xp = mid_hwc[oh + kh][ow + kw];
-                        const float *wp = w1_hwc[oc][kh][kw];
-                        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(xp + 0), _mm256_loadu_ps(wp + 0), acc0);
-                        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(xp + 8), _mm256_loadu_ps(wp + 8), acc1);
-                    }
-                }
-                grid_delta[oc * NR_SSB_GRID_SIZE + out_pos] = hsum256_ps(_mm256_add_ps(acc0, acc1)) + ref1_b[oc];
-            }
-        }
-    }
-}
-
-#else /* Pure C11 scalar fallback */
 
 static void layernorm_tokens(
     const float *x,
@@ -1011,8 +527,6 @@ static void apply_channel_mlp_residual(
     }
 }
 
-#endif /* NR_SSB_MIXER_USE_AVX2 */
-
 /* =========================================================================
  * SpectralDelayMixerBlock (20-pt Orthonormal Complex DFT + Dynamic Delay Gate)
  * ========================================================================= */
@@ -1024,98 +538,6 @@ static void run_spectral_delay_block(
 ) {
     layernorm_tokens(ws->tok, ws->tok_ln, blk->ln1_w, blk->ln1_b, NR_SSB_NRB, NR_SSB_MIXER_D_MODEL);
 
-#if NR_SSB_MIXER_USE_AVX2
-    float x_re[NR_SSB_NRB][NR_SSB_MIXER_D_HALF];
-    float x_im[NR_SSB_NRB][NR_SSB_MIXER_D_HALF];
-    deinterleave_tokens_20x64(ws->tok_ln, x_re, x_im);
-
-    /* 1. 20-point orthonormal forward DFT (contiguous 8-wide complex channels). */
-    for (int k = 0; k < NR_SSB_NRB; ++k) {
-        float *dr = ws->dft_r + k * NR_SSB_MIXER_D_HALF;
-        float *di = ws->dft_i + k * NR_SSB_MIXER_D_HALF;
-        for (int h = 0; h < NR_SSB_MIXER_D_HALF; h += 8) {
-            __m256 ar = _mm256_setzero_ps();
-            __m256 ai = _mm256_setzero_ps();
-            for (int n = 0; n < NR_SSB_NRB; ++n) {
-                const __m256 vc = _mm256_set1_ps(g_dft20_cos[k][n]);
-                const __m256 vs = _mm256_set1_ps(g_dft20_sin[k][n]);
-                const __m256 xr = _mm256_loadu_ps(&x_re[n][h]);
-                const __m256 xi = _mm256_loadu_ps(&x_im[n][h]);
-                ar = _mm256_fmadd_ps(xr, vc, _mm256_fmadd_ps(xi, vs, ar));
-                ai = _mm256_fmadd_ps(xi, vc, _mm256_fnmadd_ps(xr, vs, ai));
-            }
-            _mm256_storeu_ps(dr + h, ar);
-            _mm256_storeu_ps(di + h, ai);
-        }
-    }
-
-    /* 2. Global delay power profile delay_pow[20] -> dyn_gate (20 -> 40 -> 40). */
-    float delay_pow[NR_SSB_NRB];
-    const float inv_half = 1.0f / (float)NR_SSB_MIXER_D_HALF;
-    for (int k = 0; k < NR_SSB_NRB; ++k) {
-        const float *dr = ws->dft_r + k * NR_SSB_MIXER_D_HALF;
-        const float *di = ws->dft_i + k * NR_SSB_MIXER_D_HALF;
-        __m256 vsum = _mm256_setzero_ps();
-        for (int h = 0; h < NR_SSB_MIXER_D_HALF; h += 8) {
-            __m256 vr = _mm256_loadu_ps(dr + h);
-            __m256 vi = _mm256_loadu_ps(di + h);
-            vsum = _mm256_add_ps(vsum, _mm256_sqrt_ps(_mm256_fmadd_ps(vr, vr, _mm256_mul_ps(vi, vi))));
-        }
-        delay_pow[k] = hsum256_ps(vsum) * inv_half;
-    }
-
-    float gate_hid[2 * NR_SSB_NRB];
-    float gate_out[2 * NR_SSB_NRB];
-    linear_batch_avx2(delay_pow, gate_hid, blk->gate_fc1_w, blk->gate_fc1_b, 1, NR_SSB_NRB, 2 * NR_SSB_NRB, 0, 1, lrelu_slope);
-    linear_batch_avx2(gate_hid, gate_out, blk->gate_fc2_w, blk->gate_fc2_b, 1, 2 * NR_SSB_NRB, 2 * NR_SSB_NRB, 0, 0, 0.0f);
-
-    /* 3. Complex delay filtering. */
-    for (int k = 0; k < NR_SSB_NRB; ++k) {
-        const __m256 vmr = _mm256_set1_ps(1.0f + gate_out[2 * k]);
-        const __m256 vmi = _mm256_set1_ps(gate_out[2 * k + 1]);
-        const float *wr = blk->delay_w_r + k * NR_SSB_MIXER_D_HALF;
-        const float *wi = blk->delay_w_i + k * NR_SSB_MIXER_D_HALF;
-        const float *dr = ws->dft_r + k * NR_SSB_MIXER_D_HALF;
-        const float *di = ws->dft_i + k * NR_SSB_MIXER_D_HALF;
-        float *fr_out = ws->dft_fr + k * NR_SSB_MIXER_D_HALF;
-        float *fi_out = ws->dft_fi + k * NR_SSB_MIXER_D_HALF;
-        for (int h = 0; h < NR_SSB_MIXER_D_HALF; h += 8) {
-            const __m256 vwr = _mm256_loadu_ps(wr + h);
-            const __m256 vwi = _mm256_loadu_ps(wi + h);
-            const __m256 vdr = _mm256_loadu_ps(dr + h);
-            const __m256 vdi = _mm256_loadu_ps(di + h);
-            const __m256 gr = _mm256_fmsub_ps(vwr, vmr, _mm256_mul_ps(vwi, vmi));
-            const __m256 gi = _mm256_fmadd_ps(vwr, vmi, _mm256_mul_ps(vwi, vmr));
-            _mm256_storeu_ps(fr_out + h, _mm256_fmsub_ps(vdr, gr, _mm256_mul_ps(vdi, gi)));
-            _mm256_storeu_ps(fi_out + h, _mm256_fmadd_ps(vdr, gi, _mm256_mul_ps(vdi, gr)));
-        }
-    }
-
-    /* 4. 20-point orthonormal inverse DFT + residual add into ws->tok. */
-    for (int n = 0; n < NR_SSB_NRB; ++n) {
-        float *tn = ws->tok + n * NR_SSB_MIXER_D_MODEL;
-        float out_r[NR_SSB_MIXER_D_HALF];
-        float out_i[NR_SSB_MIXER_D_HALF];
-        for (int h = 0; h < NR_SSB_MIXER_D_HALF; h += 8) {
-            __m256 ar = _mm256_setzero_ps();
-            __m256 ai = _mm256_setzero_ps();
-            for (int k = 0; k < NR_SSB_NRB; ++k) {
-                const __m256 vc = _mm256_set1_ps(g_dft20_cos[k][n]);
-                const __m256 vs = _mm256_set1_ps(g_dft20_sin[k][n]);
-                const __m256 fr = _mm256_loadu_ps(ws->dft_fr + k * NR_SSB_MIXER_D_HALF + h);
-                const __m256 fi = _mm256_loadu_ps(ws->dft_fi + k * NR_SSB_MIXER_D_HALF + h);
-                ar = _mm256_fmadd_ps(fr, vc, _mm256_fnmadd_ps(fi, vs, ar));
-                ai = _mm256_fmadd_ps(fr, vs, _mm256_fmadd_ps(fi, vc, ai));
-            }
-            _mm256_storeu_ps(out_r + h, ar);
-            _mm256_storeu_ps(out_i + h, ai);
-        }
-        for (int h = 0; h < NR_SSB_MIXER_D_HALF; ++h) {
-            tn[2 * h]     += out_r[h];
-            tn[2 * h + 1] += out_i[h];
-        }
-    }
-#else
     /* 1. 20-point orthonormal forward DFT along token axis S=20 for each of 64 complex channels */
     for (int k = 0; k < NR_SSB_NRB; ++k) {
         float *dr = ws->dft_r + k * NR_SSB_MIXER_D_HALF;
@@ -1190,7 +612,6 @@ static void run_spectral_delay_block(
             }
         }
     }
-#endif
 
     /* 5. Channel-Mixing MLP + residual */
     apply_channel_mlp_residual(
@@ -1213,58 +634,6 @@ static void run_complex_token_block(
 ) {
     layernorm_tokens(ws->tok, ws->tok_ln, blk->ln1_w, blk->ln1_b, NR_SSB_NRB, NR_SSB_MIXER_D_MODEL);
 
-#if NR_SSB_MIXER_USE_AVX2
-    /* All 64 complex channels share the same weights: batch 8 channels per YMM. */
-    float x_re[NR_SSB_NRB][NR_SSB_MIXER_D_HALF];
-    float x_im[NR_SSB_NRB][NR_SSB_MIXER_D_HALF];
-    deinterleave_tokens_20x64(ws->tok_ln, x_re, x_im);
-    const __m256 vslope = _mm256_set1_ps(lrelu_slope);
-
-    for (int h = 0; h < NR_SSB_MIXER_D_HALF; h += 8) {
-        float ur[NR_SSB_MIXER_D_TOK_MIX][8];
-        float ui[NR_SSB_MIXER_D_TOK_MIX][8];
-
-        for (int d = 0; d < NR_SSB_MIXER_D_TOK_MIX; ++d) {
-            const float *wr = blk->c1_wr + d * NR_SSB_NRB;
-            const float *wi = blk->c1_wi + d * NR_SSB_NRB;
-            __m256 yr = _mm256_set1_ps(blk->c1_br[d] - blk->c1_bi[d]);
-            __m256 yi = _mm256_set1_ps(blk->c1_bi[d] + blk->c1_br[d]);
-            for (int s = 0; s < NR_SSB_NRB; ++s) {
-                const __m256 vwr = _mm256_set1_ps(wr[s]);
-                const __m256 vwi = _mm256_set1_ps(wi[s]);
-                const __m256 xr = _mm256_loadu_ps(&x_re[s][h]);
-                const __m256 xi = _mm256_loadu_ps(&x_im[s][h]);
-                yr = _mm256_fmadd_ps(vwr, xr, _mm256_fnmadd_ps(vwi, xi, yr));
-                yi = _mm256_fmadd_ps(vwi, xr, _mm256_fmadd_ps(vwr, xi, yi));
-            }
-            _mm256_storeu_ps(ur[d], lrelu_ps(yr, vslope));
-            _mm256_storeu_ps(ui[d], lrelu_ps(yi, vslope));
-        }
-
-        for (int s = 0; s < NR_SSB_NRB; ++s) {
-            const float *wr = blk->c2_wr + s * NR_SSB_MIXER_D_TOK_MIX;
-            const float *wi = blk->c2_wi + s * NR_SSB_MIXER_D_TOK_MIX;
-            __m256 vr = _mm256_set1_ps(blk->c2_br[s] - blk->c2_bi[s]);
-            __m256 vi = _mm256_set1_ps(blk->c2_bi[s] + blk->c2_br[s]);
-            for (int d = 0; d < NR_SSB_MIXER_D_TOK_MIX; ++d) {
-                const __m256 vwr = _mm256_set1_ps(wr[d]);
-                const __m256 vwi = _mm256_set1_ps(wi[d]);
-                const __m256 vur = _mm256_loadu_ps(ur[d]);
-                const __m256 vui = _mm256_loadu_ps(ui[d]);
-                vr = _mm256_fmadd_ps(vwr, vur, _mm256_fnmadd_ps(vwi, vui, vr));
-                vi = _mm256_fmadd_ps(vwi, vur, _mm256_fmadd_ps(vwr, vui, vi));
-            }
-            float out_r[8], out_i[8];
-            _mm256_storeu_ps(out_r, vr);
-            _mm256_storeu_ps(out_i, vi);
-            float *ts = ws->tok + s * NR_SSB_MIXER_D_MODEL + 2 * h;
-            for (int lane = 0; lane < 8; ++lane) {
-                ts[2 * lane]     += out_r[lane];
-                ts[2 * lane + 1] += out_i[lane];
-            }
-        }
-    }
-#else
     /* ctok1: (20 -> 64) complex linear for each of 64 complex channels */
     for (int h = 0; h < NR_SSB_MIXER_D_HALF; ++h) {
         float xr[NR_SSB_NRB];
@@ -1307,7 +676,6 @@ static void run_complex_token_block(
             ws->tok[s * NR_SSB_MIXER_D_MODEL + 2 * h + 1] += vi;
         }
     }
-#endif
 
     /* Channel-Mixing MLP + residual */
     apply_channel_mlp_residual(
@@ -1448,14 +816,6 @@ int nr_ssb_mixer_estimate_from_pilots(
     }
 
     /* 4. Stem -> token buffer ws->tok [20][128] + pos_emb */
-#if NR_SSB_MIXER_USE_AVX2
-    if (model->arch == NR_SSB_MIXER_SPECTRAL_DELAY_12X3) {
-        stem_spectral_avx2(ws->grid_in, model->stem_conv0_w, model->stem_conv0_b, model->pos_emb, ws->tok);
-    } else {
-        stem_hybrid_conv0_avx2(ws->grid_in, ws->stem_mid, model->stem_conv0_w, model->stem_conv0_b, model->lrelu_slope);
-        stem_hybrid_conv1_avx2(ws->stem_mid, model->stem_conv1_w, model->stem_conv1_b, model->pos_emb, ws->tok);
-    }
-#else
     if (model->arch == NR_SSB_MIXER_SPECTRAL_DELAY_12X3) {
         /* Conv2d(2 -> 128, k=(12,3), s=(12,3)) produces (128, 20, 1); transpose to (20, 128) */
         float stem_chw[NR_SSB_MIXER_D_MODEL * NR_SSB_NRB];
@@ -1499,7 +859,6 @@ int nr_ssb_mixer_estimate_from_pilots(
             }
         }
     }
-#endif
 
     /* 5. Mixer Backbone Blocks */
     if (model->arch == NR_SSB_MIXER_SPECTRAL_DELAY_12X3) {
@@ -1515,26 +874,6 @@ int nr_ssb_mixer_estimate_from_pilots(
     /* 6. Final LayerNorm + Head -> ws->grid_delta [2][240][3] */
     layernorm_tokens(ws->tok, ws->tok_ln, model->final_ln_w, model->final_ln_b, NR_SSB_NRB, NR_SSB_MIXER_D_MODEL);
 
-#if NR_SSB_MIXER_USE_AVX2
-    if (model->arch == NR_SSB_MIXER_SPECTRAL_DELAY_12X3) {
-        float y_all[NR_SSB_NRB * 72];
-        linear_batch_avx2(ws->tok_ln, y_all, model->head_w, model->head_b, NR_SSB_NRB, NR_SSB_MIXER_D_MODEL, 72, 0, 0, 0.0f);
-        for (int rb = 0; rb < NR_SSB_NRB; ++rb) {
-            const float *y_tok = y_all + rb * 72;
-            memcpy(ws->grid_delta + (0 * NR_SSB_NSC + rb * 12) * NR_SSB_NSYM, y_tok + 0,  36 * sizeof(float));
-            memcpy(ws->grid_delta + (1 * NR_SSB_NSC + rb * 12) * NR_SSB_NSYM, y_tok + 36, 36 * sizeof(float));
-        }
-    } else {
-        head_hybrid_ref_avx2(
-            ws->tok_ln,
-            model->head_w, model->head_b,
-            model->ref_conv0_w, model->ref_conv0_b,
-            model->ref_conv1_w, model->ref_conv1_b,
-            model->lrelu_slope,
-            ws->grid_delta
-        );
-    }
-#else
     if (model->arch == NR_SSB_MIXER_SPECTRAL_DELAY_12X3) {
         float y_tok[2 * 12 * 3];
         for (int rb = 0; rb < NR_SSB_NRB; ++rb) {
@@ -1590,7 +929,6 @@ int nr_ssb_mixer_estimate_from_pilots(
             0, model->lrelu_slope
         );
     }
-#endif
 
     /* 7. Residual connection: h_norm = grid_base + grid_delta */
     for (int i = 0; i < 2 * NR_SSB_GRID_SIZE; ++i) {
